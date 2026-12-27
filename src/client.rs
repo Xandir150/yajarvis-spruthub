@@ -219,26 +219,39 @@ impl ActiveSession {
         args: Value,
         timeout: Duration,
     ) -> Result<Value, SprutError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let (tx, rx) = oneshot::channel();
         let id = self.pending.allocate(tx);
         let serial = self.serial.read().ok().and_then(|g| g.clone());
         let payload = build_rpc_request(id, &self.token, serial.as_deref(), group, op, args);
-        let text = serde_json::to_string(&payload)
-            .map_err(|_| SprutError::Protocol("serialize rpc request failed".into()))?;
+        let text = match serde_json::to_string(&payload) {
+            Ok(t) => t,
+            Err(_) => {
+                self.pending.remove(id);
+                return Err(SprutError::Protocol("serialize rpc request failed".into()));
+            }
+        };
 
-        if self
-            .outbound
-            .send(Message::Text(text.into()))
+        match tokio::time::timeout_at(deadline, self.outbound.send(Message::Text(text.into())))
             .await
-            .is_err()
         {
-            self.pending.remove(id);
-            return Err(SprutError::NotConnected);
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.pending.remove(id);
+                return Err(SprutError::NotConnected);
+            }
+            Err(_) => {
+                self.pending.remove(id);
+                return Err(SprutError::QueueTimeout);
+            }
         }
 
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(SprutError::NotConnected),
+            Ok(Err(_)) => {
+                self.pending.remove(id);
+                Err(SprutError::NotConnected)
+            }
             Err(_) => {
                 self.pending.remove(id);
                 Err(SprutError::Timeout)
@@ -979,5 +992,45 @@ mod tests {
         );
         assert!(!format!("{err}").contains(fake_token));
         assert!(!format!("{err:?}").contains(fake_token));
+    }
+
+    #[tokio::test]
+    async fn call_times_out_on_full_outbound_queue_and_cleans_pending() {
+        let (tx, _rx) = mpsc::channel::<Message>(1);
+        // Pre-fill the outbound channel with no consumer reading from `_rx`.
+        tx.try_send(Message::Text("blocker".into()))
+            .expect("channel has capacity 1");
+
+        let pending = Arc::new(PendingMap::new());
+        let session = ActiveSession {
+            epoch: 1,
+            outbound: tx,
+            pending: Arc::clone(&pending),
+            sync_buffer: Arc::new(Mutex::new(None)),
+            token: "fake-token".into(),
+            serial: RwLock::new(None),
+        };
+
+        let started = tokio::time::Instant::now();
+        let err = session
+            .call(
+                "characteristic",
+                "update",
+                json!({ "aId": 1, "sId": 2, "cId": 3, "control": { "value": { "boolValue": false } } }),
+                Duration::from_millis(60),
+            )
+            .await
+            .expect_err("expected queue timeout when outbound channel is full");
+
+        assert_eq!(err, SprutError::QueueTimeout);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "call did not honor deadline on full queue: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            pending.entries.lock().unwrap().is_empty(),
+            "pending map must be cleaned up on queue timeout"
+        );
     }
 }

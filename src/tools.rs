@@ -213,6 +213,9 @@ fn map_sprut_error(err: SprutError) -> String {
         SprutError::NotConnected => {
             "Sprut.hub недоступен: нет активного WebSocket-подключения.".into()
         }
+        SprutError::QueueTimeout => {
+            "Таймаут очереди отправки Sprut.hub: команда не отправлена.".into()
+        }
         SprutError::Timeout => "Таймаут ожидания ответа от Sprut.hub.".into(),
         SprutError::Cancelled => "Операция отменена из-за смены настроек или остановки.".into(),
         SprutError::AuthFailed(_) => {
@@ -707,6 +710,18 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
                     "service_id": s_id,
                     "characteristic_id": c_id,
                     "status": "ok"
+                }));
+            }
+            Err(SprutError::QueueTimeout) => {
+                not_started += 1;
+                results.push(json!({
+                    "device_id": acc.id,
+                    "name": acc.name,
+                    "room": room_name_for(&snap.rooms, acc.effective_room_id()),
+                    "service_id": s_id,
+                    "characteristic_id": c_id,
+                    "status": "not_started",
+                    "error": map_sprut_error(SprutError::QueueTimeout)
                 }));
             }
             Err(SprutError::Timeout) => {
