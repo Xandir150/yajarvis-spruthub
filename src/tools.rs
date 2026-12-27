@@ -1743,7 +1743,11 @@ mod tests {
                 "expected decorative fallback match for: {name}"
             );
         }
-        assert!(!is_decorative_light(&main_lamp, &main_lamp.services[0], &empty));
+        assert!(!is_decorative_light(
+            &main_lamp,
+            &main_lamp.services[0],
+            &empty
+        ));
     }
 
     #[test]

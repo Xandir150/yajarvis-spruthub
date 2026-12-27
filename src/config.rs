@@ -268,10 +268,7 @@ mod tests {
         assert!(from_str.decorative_lights.matches(7, 18));
         assert!(!from_str.decorative_lights.matches(7, 19));
         assert!(!from_str.decorative_lights.matches(10, 2));
-        assert_eq!(
-            from_str.summary(),
-            "host=192.0.2.10 token=set decorative=8"
-        );
+        assert_eq!(from_str.summary(), "host=192.0.2.10 token=set decorative=8");
 
         let from_arr = PluginConfig::from_settings(&map(json!({
             "host": "192.0.2.10",

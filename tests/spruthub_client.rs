@@ -360,6 +360,7 @@ async fn connects_caches_catalog_reconnects_and_switches_host_cleanly() {
     client.configure(PluginConfig {
         host: hub_a.host(),
         token: "fake-token-a".into(),
+        ..Default::default()
     });
 
     wait_for("hub A connected", || {
@@ -413,6 +414,7 @@ async fn connects_caches_catalog_reconnects_and_switches_host_cleanly() {
     client.configure(PluginConfig {
         host: hub_b.host(),
         token: "fake-token-b".into(),
+        ..Default::default()
     });
 
     wait_for("hub B connected and cache switched", || {
@@ -467,6 +469,7 @@ async fn connects_caches_catalog_reconnects_and_switches_host_cleanly() {
     client.configure(PluginConfig {
         host: hub_b.host(),
         token: String::new(),
+        ..Default::default()
     });
     assert_eq!(client.state(), ConnectionState::Unconfigured);
     assert!(!client.cache().read().unwrap().is_ready());
@@ -501,6 +504,7 @@ async fn replays_streaming_event_received_mid_catalog_sync() {
     client.configure(PluginConfig {
         host: hub.host(),
         token: "fake-token-sync".into(),
+        ..Default::default()
     });
 
     wait_for("hub connected with mid-sync event applied", || {
@@ -538,6 +542,7 @@ async fn rpc_error_never_leaks_server_message_or_echoed_token() {
     client.configure(PluginConfig {
         host: hub.host(),
         token: fake_token.into(),
+        ..Default::default()
     });
 
     wait_for("hub connected before rpc error check", || {
