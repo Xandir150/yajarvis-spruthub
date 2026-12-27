@@ -1271,9 +1271,6 @@ fn select_writable_characteristic<'a>(
 ) -> CharSelectOutcome<'a> {
     let mut candidates = find_characteristics(acc, char_query);
 
-    if let Some(sid) = service_id {
-        candidates.retain(|c| c.s_id == sid);
-    }
     if let Some(sname) = service_name {
         let norm_s = normalize_text(sname);
         let exact: Vec<&Characteristic> = candidates
@@ -1288,6 +1285,9 @@ fn select_writable_characteristic<'a>(
                 service_for_char(acc, c).is_some_and(|s| text_matches_query(&s.name, sname))
             });
         }
+    }
+    if let Some(sid) = service_id {
+        candidates.retain(|c| c.s_id == sid);
     }
 
     if candidates.is_empty() {
@@ -1334,19 +1334,18 @@ fn select_writable_characteristic<'a>(
             .collect();
         if !lightbulbs.is_empty() {
             writable = lightbulbs;
-        }
-
-        if writable.len() > 1 {
-            let non_decorative: Vec<&Characteristic> = writable
-                .iter()
-                .copied()
-                .filter(|c| {
-                    service_for_char(acc, c)
-                        .is_some_and(|s| !is_decorative_light(acc, s, decorative))
-                })
-                .collect();
-            if !non_decorative.is_empty() {
-                writable = non_decorative;
+            if writable.len() > 1 {
+                let non_decorative: Vec<&Characteristic> = writable
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        service_for_char(acc, c)
+                            .is_some_and(|s| !is_decorative_light(acc, s, decorative))
+                    })
+                    .collect();
+                if !non_decorative.is_empty() {
+                    writable = non_decorative;
+                }
             }
         }
     }
@@ -2121,6 +2120,143 @@ mod tests {
                 assert!(msg.contains("service_id"));
                 assert!(msg.contains("service"));
             }
+        }
+    }
+
+    #[test]
+    fn decorative_filter_does_not_apply_to_switches_or_drop_all_lightbulbs() {
+        let empty = DecorativeLights::default();
+
+        // Two switches where one name matches the decorative substring fallback ("Фон"):
+        // must remain ambiguous because decorative filtering applies only to Lightbulb.
+        let relay = Accessory {
+            id: 30,
+            name: "Реле".into(),
+            online: Some(true),
+            services: vec![
+                Service {
+                    a_id: 30,
+                    s_id: 1,
+                    name: "Основной".into(),
+                    kind: "Switch".into(),
+                    characteristics: vec![make_on_char(30, 1, 1)],
+                    ..Default::default()
+                },
+                Service {
+                    a_id: 30,
+                    s_id: 2,
+                    name: "Фон".into(),
+                    kind: "Switch".into(),
+                    characteristics: vec![make_on_char(30, 2, 1)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        match select_writable_characteristic(&relay, "On", None, None, &empty) {
+            CharSelectOutcome::Selected(ch) => {
+                panic!(
+                    "expected ambiguity for Switch relay, got Selected({})",
+                    ch.s_id
+                )
+            }
+            CharSelectOutcome::EarlyReturn(v) => {
+                assert_eq!(v["ok"], false);
+                assert_eq!(v["ambiguous"], true);
+                assert_eq!(v["candidates"].as_array().unwrap().len(), 2);
+            }
+        }
+
+        // Two lightbulbs that both match decorative filter: must remain ambiguous safely.
+        let both_decorative = Accessory {
+            id: 31,
+            name: "Подсветка".into(),
+            online: Some(true),
+            services: vec![
+                Service {
+                    a_id: 31,
+                    s_id: 1,
+                    name: "Фон".into(),
+                    kind: "Lightbulb".into(),
+                    characteristics: vec![make_on_char(31, 1, 1)],
+                    ..Default::default()
+                },
+                Service {
+                    a_id: 31,
+                    s_id: 2,
+                    name: "Лента".into(),
+                    kind: "Lightbulb".into(),
+                    characteristics: vec![make_on_char(31, 2, 1)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        match select_writable_characteristic(&both_decorative, "On", None, None, &empty) {
+            CharSelectOutcome::Selected(ch) => {
+                panic!(
+                    "expected ambiguity when all lightbulbs are decorative, got Selected({})",
+                    ch.s_id
+                )
+            }
+            CharSelectOutcome::EarlyReturn(v) => {
+                assert_eq!(v["ok"], false);
+                assert_eq!(v["ambiguous"], true);
+                assert_eq!(v["candidates"].as_array().unwrap().len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_service_id_and_service_name_are_rejected() {
+        let empty = DecorativeLights::default();
+        let lamp = Accessory {
+            id: 40,
+            name: "Светильник".into(),
+            online: Some(true),
+            services: vec![
+                Service {
+                    a_id: 40,
+                    s_id: 13,
+                    name: "Свет".into(),
+                    kind: "Lightbulb".into(),
+                    characteristics: vec![make_on_char(40, 13, 1)],
+                    ..Default::default()
+                },
+                Service {
+                    a_id: 40,
+                    s_id: 18,
+                    name: "Свет фона".into(),
+                    kind: "Lightbulb".into(),
+                    characteristics: vec![make_on_char(40, 18, 1)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Conflicting selectors: exact name "Свет" points to 13, but service_id is 18.
+        match select_writable_characteristic(&lamp, "On", Some(18), Some("Свет"), &empty) {
+            CharSelectOutcome::Selected(ch) => {
+                panic!(
+                    "expected rejection for conflicting selectors, got Selected({})",
+                    ch.s_id
+                )
+            }
+            CharSelectOutcome::EarlyReturn(v) => {
+                assert_eq!(v["ok"], false);
+                assert!(v.get("ambiguous").is_none());
+            }
+        }
+
+        // Consistent selectors succeed.
+        match select_writable_characteristic(&lamp, "On", Some(13), Some("Свет"), &empty) {
+            CharSelectOutcome::Selected(ch) => assert_eq!(ch.s_id, 13),
+            CharSelectOutcome::EarlyReturn(v) => panic!("expected Selected(13), got {v}"),
+        }
+        match select_writable_characteristic(&lamp, "On", Some(18), Some("Свет фона"), &empty) {
+            CharSelectOutcome::Selected(ch) => assert_eq!(ch.s_id, 18),
+            CharSelectOutcome::EarlyReturn(v) => panic!("expected Selected(18), got {v}"),
         }
     }
 
