@@ -167,11 +167,13 @@ impl<'a> SyncGuard<'a> {
             return;
         };
         let buffered = buf_guard.take().unwrap_or_default();
-        // Lock ordering is always sync_buffer -> cache.
-        if current_epoch.load(Ordering::Acquire) != expected_epoch {
-            return;
-        }
+        // Lock ordering is always sync_buffer -> cache. Check epoch under the
+        // cache write lock so a concurrent configure/shutdown clear can never
+        // be overwritten by a stale snapshot.
         if let Ok(mut cache_guard) = cache.write() {
+            if current_epoch.load(Ordering::Acquire) != expected_epoch {
+                return;
+            }
             cache_guard.replace_catalog(hub, accessories, rooms, groups, scenarios);
             for ev in buffered {
                 cache_guard.update_characteristic_value(ev.a_id, ev.s_id, ev.c_id, ev.value);
@@ -222,7 +224,7 @@ impl ActiveSession {
         let serial = self.serial.read().ok().and_then(|g| g.clone());
         let payload = build_rpc_request(id, &self.token, serial.as_deref(), group, op, args);
         let text = serde_json::to_string(&payload)
-            .map_err(|e| SprutError::Protocol(format!("serialize rpc request: {e}")))?;
+            .map_err(|_| SprutError::Protocol("serialize rpc request failed".into()))?;
 
         if self
             .outbound
@@ -315,9 +317,17 @@ impl SprutClient {
             .map(|p| p.config.host != cfg.host)
             .unwrap_or(false);
 
-        // Invalidate any in-flight reader/sync task from the previous session before
-        // aborting the supervisor or clearing the cache.
-        let new_epoch = self.inner.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        // Invalidate any in-flight reader/sync task atomically with cache clearing
+        // under the cache write lock so stale writers cannot race past the clear.
+        let should_clear = host_changed || cfg.host.is_empty() || cfg.token.is_empty();
+        let new_epoch = {
+            let mut cache = self.inner.cache.write().expect("cache lock");
+            let next = self.inner.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            if should_clear {
+                cache.clear();
+            }
+            next
+        };
 
         if let Some(old) = prev {
             let _ = old.cancel_tx.send(true);
@@ -328,12 +338,6 @@ impl SprutClient {
             && let Some(old_session) = session_guard.take()
         {
             old_session.pending.fail_all(&SprutError::Cancelled);
-        }
-
-        if (host_changed || cfg.host.is_empty() || cfg.token.is_empty())
-            && let Ok(mut cache) = self.inner.cache.write()
-        {
-            cache.clear();
         }
 
         if cfg.host.is_empty() || cfg.token.is_empty() {
@@ -358,7 +362,10 @@ impl SprutClient {
 
     /// Cancels the active connection loop and waits for the background task to stop.
     pub async fn shutdown(&self) {
-        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+        {
+            let _cache = self.inner.cache.write().expect("cache lock");
+            self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+        }
         let handle = {
             let mut guard = self.inner.supervisor.lock().expect("supervisor lock");
             guard.take()
@@ -682,7 +689,7 @@ async fn bootstrap_session(
         .cloned()
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|e| SprutError::Protocol(format!("parse hub.list: {e}")))?
+        .map_err(|_| SprutError::Protocol("parse hub.list: invalid schema".into()))?
         .unwrap_or_default();
 
     let hub = hubs
@@ -722,7 +729,7 @@ async fn fetch_and_store_catalog(
         .cloned()
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|e| SprutError::Protocol(format!("parse accessory.list: {e}")))?
+        .map_err(|_| SprutError::Protocol("parse accessory.list: invalid schema".into()))?
         .unwrap_or_default();
 
     let room_result = session
@@ -735,7 +742,7 @@ async fn fetch_and_store_catalog(
         .cloned()
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|e| SprutError::Protocol(format!("parse room.list: {e}")))?
+        .map_err(|_| SprutError::Protocol("parse room.list: invalid schema".into()))?
         .unwrap_or_default();
 
     let scenario_result = session
@@ -748,7 +755,7 @@ async fn fetch_and_store_catalog(
         .cloned()
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|e| SprutError::Protocol(format!("parse scenario.list: {e}")))?
+        .map_err(|_| SprutError::Protocol("parse scenario.list: invalid schema".into()))?
         .unwrap_or_default();
 
     // Optional: hubs that implement `group.list` populate cached groups;
@@ -866,17 +873,18 @@ fn handle_streaming_event(
         return;
     }
 
-    // Lock ordering is always sync_buffer -> cache.
+    // Lock ordering is always sync_buffer -> cache. Check epoch under the
+    // cache write lock so stale events can never land after configure/shutdown.
     let Ok(mut buf_guard) = sync_buffer.lock() else {
         return;
     };
-    if current_epoch.load(Ordering::Acquire) != expected_epoch {
-        return;
-    }
-    if let Some(buf) = buf_guard.as_mut() {
-        buf.extend(parsed.iter().cloned());
-    }
     if let Ok(mut guard) = cache.write() {
+        if current_epoch.load(Ordering::Acquire) != expected_epoch {
+            return;
+        }
+        if let Some(buf) = buf_guard.as_mut() {
+            buf.extend(parsed.iter().cloned());
+        }
         for ev in parsed {
             guard.update_characteristic_value(ev.a_id, ev.s_id, ev.c_id, ev.value);
         }
@@ -898,5 +906,78 @@ mod tests {
         assert_eq!(cfg.delay_for_attempt(2), Duration::from_millis(200));
         assert_eq!(cfg.delay_for_attempt(3), Duration::from_millis(200));
         assert_eq!(cfg.delay_for_attempt(50), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn stale_epoch_does_not_overwrite_cleared_cache() {
+        let cache = Arc::new(RwLock::new(CatalogCache::new()));
+        let epoch = AtomicU64::new(2);
+        let sync_buffer: SyncBuffer = Arc::new(Mutex::new(None));
+
+        let guard = SyncGuard::start(&sync_buffer);
+        guard.finish_and_replace(
+            &cache,
+            &epoch,
+            1, // stale epoch
+            Some(HubInfo {
+                serial: "OLD-HUB".into(),
+                name: "Old".into(),
+                online: true,
+                ..Default::default()
+            }),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        assert!(!cache.read().unwrap().is_ready());
+        assert!(cache.read().unwrap().hub().is_none());
+    }
+
+    #[tokio::test]
+    async fn malformed_hub_list_schema_does_not_leak_payload() {
+        let fake_token = "secret-token-in-bad-hub-list";
+        let (tx, mut rx) = mpsc::channel::<Message>(4);
+        let pending = Arc::new(PendingMap::new());
+        let session = ActiveSession {
+            epoch: 1,
+            outbound: tx,
+            pending: Arc::clone(&pending),
+            sync_buffer: Arc::new(Mutex::new(None)),
+            token: fake_token.into(),
+            serial: RwLock::new(None),
+        };
+        let cache = Arc::new(RwLock::new(CatalogCache::new()));
+        let epoch = AtomicU64::new(1);
+
+        let responder = tokio::spawn(async move {
+            if let Some(Message::Text(text)) = rx.recv().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                pending.resolve(
+                    id,
+                    Ok(json!({
+                        "hub": {
+                            "list": {
+                                "hubs": format!("unexpected string echoing {fake_token}")
+                            }
+                        }
+                    })),
+                );
+            }
+        });
+
+        let err = bootstrap_session(&session, &cache, &epoch, Duration::from_secs(1))
+            .await
+            .expect_err("expected parse error");
+        responder.await.unwrap();
+
+        assert_eq!(
+            err,
+            SprutError::Protocol("parse hub.list: invalid schema".into())
+        );
+        assert!(!format!("{err}").contains(fake_token));
+        assert!(!format!("{err:?}").contains(fake_token));
     }
 }
