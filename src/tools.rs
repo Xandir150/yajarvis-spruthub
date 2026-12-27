@@ -2254,7 +2254,8 @@ mod tests {
             CharSelectOutcome::Selected(ch) => assert_eq!(ch.s_id, 13),
             CharSelectOutcome::EarlyReturn(v) => panic!("expected Selected(13), got {v}"),
         }
-        match select_writable_characteristic(&lamp, "On", Some(18), Some("Свет фона"), &empty) {
+        match select_writable_characteristic(&lamp, "On", Some(18), Some("Свет фона"), &empty)
+        {
             CharSelectOutcome::Selected(ch) => assert_eq!(ch.s_id, 18),
             CharSelectOutcome::EarlyReturn(v) => panic!("expected Selected(18), got {v}"),
         }
