@@ -1,0 +1,380 @@
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use yajarvis_spruthub::client::{BackoffConfig, ClientOptions, ConnectionState, SprutClient};
+use yajarvis_spruthub::config::PluginConfig;
+use yajarvis_spruthub::protocol::{ControlValue, WS_ORIGIN, WS_SUBPROTOCOL};
+
+struct MockHub {
+    addr: std::net::SocketAddr,
+    connections: Arc<AtomicUsize>,
+    saw_subprotocol: Arc<AtomicBool>,
+    saw_origin: Arc<AtomicBool>,
+    saw_serial_on_catalog: Arc<AtomicBool>,
+    drop_tx: watch::Sender<u64>,
+    version: Arc<AtomicUsize>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl MockHub {
+    async fn start(
+        serial: &'static str,
+        expected_token: &'static str,
+        room_name: &'static str,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let saw_subprotocol = Arc::new(AtomicBool::new(false));
+        let saw_origin = Arc::new(AtomicBool::new(false));
+        let saw_serial_on_catalog = Arc::new(AtomicBool::new(false));
+        let version = Arc::new(AtomicUsize::new(1));
+        let (drop_tx, drop_rx) = watch::channel(0u64);
+
+        let conns_clone = Arc::clone(&connections);
+        let sub_clone = Arc::clone(&saw_subprotocol);
+        let orig_clone = Arc::clone(&saw_origin);
+        let serial_clone = Arc::clone(&saw_serial_on_catalog);
+        let ver_clone = Arc::clone(&version);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                conns_clone.fetch_add(1, Ordering::SeqCst);
+                let sub_inner = Arc::clone(&sub_clone);
+                let orig_inner = Arc::clone(&orig_clone);
+                let serial_inner = Arc::clone(&serial_clone);
+                let ver_inner = Arc::clone(&ver_clone);
+                let mut my_drop_rx = drop_rx.clone();
+                let my_drop_seen = *my_drop_rx.borrow();
+
+                tokio::spawn(async move {
+                    let callback = |req: &Request, mut response: Response| {
+                        assert_eq!(req.uri().path(), "/spruthub");
+                        if let Some(proto) = req.headers().get("sec-websocket-protocol")
+                            && proto.to_str().ok() == Some(WS_SUBPROTOCOL)
+                        {
+                            sub_inner.store(true, Ordering::SeqCst);
+                            response
+                                .headers_mut()
+                                .insert("sec-websocket-protocol", proto.clone());
+                        }
+                        if let Some(orig) = req.headers().get("origin")
+                            && orig.to_str().ok() == Some(WS_ORIGIN)
+                        {
+                            orig_inner.store(true, Ordering::SeqCst);
+                        }
+                        Ok(response)
+                    };
+
+                    let Ok(ws) = accept_hdr_async(stream, callback).await else {
+                        return;
+                    };
+                    let (mut sink, mut stream) = ws.split();
+
+                    loop {
+                        tokio::select! {
+                            _ = my_drop_rx.changed() => {
+                                if *my_drop_rx.borrow() != my_drop_seen {
+                                    let _ = sink.close().await;
+                                    break;
+                                }
+                            }
+                            msg = stream.next() => {
+                                let Some(Ok(Message::Text(text))) = msg else {
+                                    break;
+                                };
+                                let Ok(req) = serde_json::from_str::<Value>(&text) else {
+                                    continue;
+                                };
+                                let id = req["id"].as_u64().unwrap_or(0);
+                                let token = req["token"].as_str().unwrap_or("");
+                                let params = &req["params"];
+
+                                if token != expected_token {
+                                    let err = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -666003, "message": "Invalid token" }
+                                    });
+                                    let _ = sink.send(Message::Text(err.to_string().into())).await;
+                                    continue;
+                                }
+
+                                let reply = if params.get("hub").and_then(|h| h.get("list")).is_some() {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "hub": {
+                                                "list": {
+                                                    "hubs": [{
+                                                        "serial": serial,
+                                                        "name": format!("Hub {serial}"),
+                                                        "online": true
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    })
+                                } else if params.get("accessory").and_then(|a| a.get("list")).is_some() {
+                                    if req["serial"].as_str() == Some(serial) {
+                                        serial_inner.store(true, Ordering::SeqCst);
+                                    }
+                                    let v = ver_inner.load(Ordering::SeqCst);
+                                    let lamp_on = v >= 2;
+                                    let mut accessories = vec![json!({
+                                        "id": 10,
+                                        "name": "Люстра",
+                                        "roomId": 1,
+                                        "online": true,
+                                        "services": [{
+                                            "aId": 10,
+                                            "sId": 2,
+                                            "name": "Свет",
+                                            "type": "Lightbulb",
+                                            "characteristics": [{
+                                                "aId": 10,
+                                                "sId": 2,
+                                                "cId": 3,
+                                                "control": {
+                                                    "name": "On",
+                                                    "type": "On",
+                                                    "value": { "boolValue": lamp_on },
+                                                    "read": true,
+                                                    "write": true,
+                                                    "events": true
+                                                }
+                                            }]
+                                        }]
+                                    })];
+                                    if v >= 2 {
+                                        accessories.push(json!({
+                                            "id": 20,
+                                            "name": "Торшер",
+                                            "roomId": 1,
+                                            "online": true,
+                                            "services": []
+                                        }));
+                                    }
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "accessory": { "list": { "accessories": accessories } }
+                                        }
+                                    })
+                                } else if params.get("room").and_then(|r| r.get("list")).is_some() {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "room": { "list": { "rooms": [{ "id": 1, "name": room_name, "visible": true }] } }
+                                        }
+                                    })
+                                } else if params.get("scenario").and_then(|s| s.get("list")).is_some() {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "scenario": { "list": { "scenarios": [{ "index": "sc-1", "name": "Вечер", "type": "BLOCK", "active": true }] } }
+                                        }
+                                    })
+                                } else if params.get("group").and_then(|g| g.get("list")).is_some() {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "group": { "list": { "groups": [{ "id": 7, "name": "Свет", "roomId": 1, "accessoryIds": [10] }] } }
+                                        }
+                                    })
+                                } else {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32601, "message": "Method not found" }
+                                    })
+                                };
+
+                                if sink.send(Message::Text(reply.to_string().into())).await.is_err() {
+                                    break;
+                                }
+
+                                // Emit a streaming event after group.list on version 1.
+                                if params.get("group").and_then(|g| g.get("list")).is_some()
+                                    && ver_inner.load(Ordering::SeqCst) == 1
+                                {
+                                    let ev = json!({
+                                        "event": {
+                                            "characteristic": {
+                                                "aId": 10,
+                                                "sId": 2,
+                                                "cId": 3,
+                                                "control": { "value": { "boolValue": true } }
+                                            }
+                                        }
+                                    });
+                                    let _ = sink.send(Message::Text(ev.to_string().into())).await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        Self {
+            addr,
+            connections,
+            saw_subprotocol,
+            saw_origin,
+            saw_serial_on_catalog,
+            drop_tx,
+            version,
+            _task: task,
+        }
+    }
+
+    fn host(&self) -> String {
+        self.addr.to_string()
+    }
+
+    fn drop_connections(&self) {
+        let next = self.drop_tx.borrow().wrapping_add(1);
+        let _ = self.drop_tx.send(next);
+    }
+}
+
+async fn wait_for<F>(desc: &str, mut cond: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if cond() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for: {desc}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test]
+async fn connects_caches_catalog_reconnects_and_switches_host_cleanly() {
+    let hub_a = MockHub::start("SH-A", "fake-token-a", "Гостиная").await;
+    let hub_b = MockHub::start("SH-B", "fake-token-b", "Спальня").await;
+
+    let client = SprutClient::new(ClientOptions {
+        backoff: BackoffConfig {
+            base: Duration::from_millis(30),
+            max: Duration::from_millis(120),
+        },
+        request_timeout: Duration::from_secs(2),
+        heartbeat_interval: Duration::from_secs(60),
+    });
+
+    client.configure(PluginConfig {
+        host: hub_a.host(),
+        token: "fake-token-a".into(),
+    });
+
+    wait_for("hub A connected", || {
+        client.state() == ConnectionState::Connected
+    })
+    .await;
+
+    assert!(hub_a.saw_subprotocol.load(Ordering::SeqCst));
+    assert!(hub_a.saw_origin.load(Ordering::SeqCst));
+    assert!(hub_a.saw_serial_on_catalog.load(Ordering::SeqCst));
+
+    // Verify full catalog cache hydrated from hub A.
+    {
+        let cache = client.cache();
+        let guard = cache.read().unwrap();
+        assert_eq!(guard.hub().unwrap().serial, "SH-A");
+        assert_eq!(guard.accessories().len(), 1);
+        assert_eq!(guard.rooms()[0].name, "Гостиная");
+        assert_eq!(guard.groups().len(), 1);
+        assert_eq!(guard.scenarios().len(), 1);
+        assert_eq!(guard.characteristic_count(), 1);
+    }
+
+    // Verify streaming event updates characteristic value in place.
+    wait_for("streaming event updates lamp to true", || {
+        let cache = client.cache();
+        let guard = cache.read().unwrap();
+        guard
+            .characteristic((10, 2, 3))
+            .and_then(|e| e.value.clone())
+            == Some(ControlValue::Bool(true))
+    })
+    .await;
+
+    // Force disconnect and bump hub A catalog to version 2 (2 accessories).
+    hub_a.version.store(2, Ordering::SeqCst);
+    let conns_before_drop = hub_a.connections.load(Ordering::SeqCst);
+    hub_a.drop_connections();
+
+    wait_for("reconnect to hub A and refresh catalog", || {
+        hub_a.connections.load(Ordering::SeqCst) > conns_before_drop && {
+            let cache = client.cache();
+            let guard = cache.read().unwrap();
+            guard.accessories().len() == 2
+        }
+    })
+    .await;
+
+    // Switch to hub B via configure; hub A must receive no new connections.
+    let hub_a_final_conns = hub_a.connections.load(Ordering::SeqCst);
+    client.configure(PluginConfig {
+        host: hub_b.host(),
+        token: "fake-token-b".into(),
+    });
+
+    wait_for("hub B connected and cache switched", || {
+        let cache = client.cache();
+        let guard = cache.read().unwrap();
+        client.state() == ConnectionState::Connected
+            && guard.hub().map(|h| h.serial.as_str()) == Some("SH-B")
+            && guard.rooms().first().map(|r| r.name.as_str()) == Some("Спальня")
+    })
+    .await;
+
+    // Trigger disconnect on hub A after switch — client must ignore it completely.
+    hub_a.drop_connections();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        hub_a.connections.load(Ordering::SeqCst),
+        hub_a_final_conns,
+        "client must not reconnect to old host after configure"
+    );
+
+    // Clearing token disconnects and wipes cache.
+    let hub_b_conns = hub_b.connections.load(Ordering::SeqCst);
+    client.configure(PluginConfig {
+        host: hub_b.host(),
+        token: String::new(),
+    });
+    assert_eq!(client.state(), ConnectionState::Unconfigured);
+    assert!(!client.cache().read().unwrap().is_ready());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        hub_b.connections.load(Ordering::SeqCst),
+        hub_b_conns,
+        "client must not reconnect when token is cleared"
+    );
+
+    client.shutdown().await;
+}
