@@ -1,7 +1,7 @@
 {
   "id": "spruthub",
   "name": "Sprut.hub",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Локальное управление устройствами, комнатами и сценариями Sprut.hub по WebSocket.",
   "author": "shady2k",
   "homepage": "https://github.com/shady2k/yajarvis-spruthub",
