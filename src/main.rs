@@ -23,7 +23,7 @@ impl SprutHubPlugin {
 
 impl Plugin for SprutHubPlugin {
     fn tools(&self) -> Vec<Value> {
-        Vec::new()
+        yajarvis_spruthub::tools::tool_definitions()
     }
 
     fn configure(&self, settings: Map<String, Value>) {
@@ -44,8 +44,19 @@ impl Plugin for SprutHubPlugin {
         }
     }
 
-    fn request(&self, _method: &str, _params: Value) -> Response<'_> {
-        Box::pin(async { Ok(Value::Null) })
+    fn request(&self, method: &str, params: Value) -> Response<'_> {
+        let method = method.to_owned();
+        let client = self.client.clone();
+        Box::pin(async move {
+            match method.as_str() {
+                "tool" => {
+                    let name = params["name"].as_str().unwrap_or("");
+                    let args = &params["arguments"];
+                    yajarvis_spruthub::tools::handle_tool_call(&client, name, args).await
+                }
+                _ => Ok(Value::Null),
+            }
+        })
     }
 
     fn stop(&self) {

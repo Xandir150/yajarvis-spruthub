@@ -11,7 +11,8 @@
   "api": 1,
   "category": "home",
   "icon": "home",
-  "provides": [],
+  "provides": ["tools"],
+  "permissions": ["tools"],
   "min_core": "0.11.7",
   "reboot_on_update": false,
   "settings": [
