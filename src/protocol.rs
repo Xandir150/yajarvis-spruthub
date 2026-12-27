@@ -22,7 +22,7 @@ pub enum SprutError {
     Cancelled,
     Timeout,
     AuthFailed(String),
-    Rpc { code: i64, message: String },
+    Rpc { code: i64, stage: Option<String> },
     Transport(String),
     Protocol(String),
 }
@@ -36,7 +36,11 @@ impl fmt::Display for SprutError {
             Self::Cancelled => write!(f, "operation cancelled"),
             Self::Timeout => write!(f, "spruthub request timed out"),
             Self::AuthFailed(msg) => write!(f, "authentication failed: {msg}"),
-            Self::Rpc { code, message } => write!(f, "rpc error ({code}): {message}"),
+            Self::Rpc {
+                code,
+                stage: Some(stage),
+            } => write!(f, "rpc error ({code}) at {stage}"),
+            Self::Rpc { code, stage: None } => write!(f, "rpc error ({code})"),
             Self::Transport(msg) => write!(f, "transport error: {msg}"),
             Self::Protocol(msg) => write!(f, "protocol error: {msg}"),
         }

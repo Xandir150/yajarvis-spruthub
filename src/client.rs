@@ -112,9 +112,99 @@ impl PendingMap {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CharacteristicEvent {
+    a_id: i64,
+    s_id: i64,
+    c_id: i64,
+    value: ControlValue,
+}
+
+type SyncBuffer = Arc<Mutex<Option<Vec<CharacteristicEvent>>>>;
+
+struct SessionTasks {
+    writer: JoinHandle<()>,
+    reader: JoinHandle<()>,
+}
+
+impl Drop for SessionTasks {
+    fn drop(&mut self) {
+        self.writer.abort();
+        self.reader.abort();
+    }
+}
+
+struct SyncGuard<'a> {
+    buffer: &'a SyncBuffer,
+    active: bool,
+}
+
+impl<'a> SyncGuard<'a> {
+    fn start(buffer: &'a SyncBuffer) -> Self {
+        if let Ok(mut guard) = buffer.lock() {
+            *guard = Some(Vec::new());
+        }
+        Self {
+            buffer,
+            active: true,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_and_replace(
+        mut self,
+        cache: &Arc<RwLock<CatalogCache>>,
+        current_epoch: &AtomicU64,
+        expected_epoch: u64,
+        hub: Option<HubInfo>,
+        accessories: Vec<Accessory>,
+        rooms: Vec<Room>,
+        groups: Vec<Group>,
+        scenarios: Vec<Scenario>,
+    ) {
+        self.active = false;
+        let Ok(mut buf_guard) = self.buffer.lock() else {
+            return;
+        };
+        let buffered = buf_guard.take().unwrap_or_default();
+        // Lock ordering is always sync_buffer -> cache.
+        if current_epoch.load(Ordering::Acquire) != expected_epoch {
+            return;
+        }
+        if let Ok(mut cache_guard) = cache.write() {
+            cache_guard.replace_catalog(hub, accessories, rooms, groups, scenarios);
+            for ev in buffered {
+                cache_guard.update_characteristic_value(ev.a_id, ev.s_id, ev.c_id, ev.value);
+            }
+        }
+    }
+}
+
+impl Drop for SyncGuard<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut guard) = self.buffer.lock()
+        {
+            *guard = None;
+        }
+    }
+}
+
+fn tag_stage(err: SprutError, stage: &'static str) -> SprutError {
+    match err {
+        SprutError::Rpc { code, .. } => SprutError::Rpc {
+            code,
+            stage: Some(stage.to_owned()),
+        },
+        other => other,
+    }
+}
+
 struct ActiveSession {
+    epoch: u64,
     outbound: mpsc::Sender<Message>,
     pending: Arc<PendingMap>,
+    sync_buffer: SyncBuffer,
     token: String,
     serial: RwLock<Option<String>>,
 }
@@ -160,6 +250,7 @@ struct Inner {
     cache: Arc<RwLock<CatalogCache>>,
     state_tx: watch::Sender<ConnectionState>,
     state_rx: watch::Receiver<ConnectionState>,
+    epoch: Arc<AtomicU64>,
     active_session: RwLock<Option<Arc<ActiveSession>>>,
     supervisor: Mutex<Option<SupervisorHandle>>,
 }
@@ -186,6 +277,7 @@ impl SprutClient {
                 cache: Arc::new(RwLock::new(CatalogCache::new())),
                 state_tx,
                 state_rx,
+                epoch: Arc::new(AtomicU64::new(0)),
                 active_session: RwLock::new(None),
                 supervisor: Mutex::new(None),
             }),
@@ -223,6 +315,10 @@ impl SprutClient {
             .map(|p| p.config.host != cfg.host)
             .unwrap_or(false);
 
+        // Invalidate any in-flight reader/sync task from the previous session before
+        // aborting the supervisor or clearing the cache.
+        let new_epoch = self.inner.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+
         if let Some(old) = prev {
             let _ = old.cancel_tx.send(true);
             old.task.abort();
@@ -249,7 +345,7 @@ impl SprutClient {
         let inner = Arc::clone(&self.inner);
         let task_cfg = cfg.clone();
         let task = tokio::spawn(async move {
-            run_supervisor(inner, task_cfg, cancel_rx).await;
+            run_supervisor(inner, task_cfg, new_epoch, cancel_rx).await;
         });
 
         let mut guard = self.inner.supervisor.lock().expect("supervisor lock");
@@ -262,6 +358,7 @@ impl SprutClient {
 
     /// Cancels the active connection loop and waits for the background task to stop.
     pub async fn shutdown(&self) {
+        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
         let handle = {
             let mut guard = self.inner.supervisor.lock().expect("supervisor lock");
             guard.take()
@@ -317,6 +414,7 @@ impl SprutClient {
         fetch_and_store_catalog(
             &session,
             &self.inner.cache,
+            &self.inner.epoch,
             hub,
             self.inner.options.request_timeout,
         )
@@ -327,6 +425,7 @@ impl SprutClient {
 async fn run_supervisor(
     inner: Arc<Inner>,
     cfg: PluginConfig,
+    epoch: u64,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let url = match validate_endpoint(&cfg.host) {
@@ -341,7 +440,7 @@ async fn run_supervisor(
     let mut attempt: u32 = 0;
 
     loop {
-        if *cancel_rx.borrow() {
+        if *cancel_rx.borrow() || inner.epoch.load(Ordering::Acquire) != epoch {
             break;
         }
 
@@ -352,14 +451,23 @@ async fn run_supervisor(
         };
         let _ = inner.state_tx.send(state);
 
-        match run_single_connection(&inner, &url, &cfg.token, &mut cancel_rx, &mut attempt).await {
+        match run_single_connection(
+            &inner,
+            &url,
+            &cfg.token,
+            epoch,
+            &mut cancel_rx,
+            &mut attempt,
+        )
+        .await
+        {
             ConnectionOutcome::Cancelled => break,
             ConnectionOutcome::Disconnected(reason) => {
                 eprintln!("spruthub: disconnected ({reason}), attempt={attempt}");
             }
         }
 
-        if *cancel_rx.borrow() {
+        if *cancel_rx.borrow() || inner.epoch.load(Ordering::Acquire) != epoch {
             break;
         }
 
@@ -389,6 +497,7 @@ async fn run_single_connection(
     inner: &Arc<Inner>,
     url: &str,
     token: &str,
+    epoch: u64,
     cancel_rx: &mut watch::Receiver<bool>,
     attempt: &mut u32,
 ) -> ConnectionOutcome {
@@ -417,12 +526,19 @@ async fn run_single_connection(
         }
     };
 
+    if inner.epoch.load(Ordering::Acquire) != epoch || *cancel_rx.borrow() {
+        return ConnectionOutcome::Cancelled;
+    }
+
     let (mut ws_sink, mut ws_stream) = ws_stream.split();
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(64);
     let pending = Arc::new(PendingMap::new());
+    let sync_buffer: SyncBuffer = Arc::new(Mutex::new(None));
     let session = Arc::new(ActiveSession {
+        epoch,
         outbound: outbound_tx.clone(),
         pending: Arc::clone(&pending),
+        sync_buffer: Arc::clone(&sync_buffer),
         token: token.to_owned(),
         serial: RwLock::new(None),
     });
@@ -442,15 +558,34 @@ async fn run_single_connection(
 
     let cache_for_reader = Arc::clone(&inner.cache);
     let pending_for_reader = Arc::clone(&pending);
+    let sync_for_reader = Arc::clone(&sync_buffer);
+    let epoch_for_reader = Arc::clone(&inner.epoch);
     let reader_task = tokio::spawn(async move {
         while let Some(frame) = ws_stream.next().await {
+            if epoch_for_reader.load(Ordering::Acquire) != epoch {
+                break;
+            }
             match frame {
                 Ok(Message::Text(text)) => {
-                    handle_incoming_text(&text, &pending_for_reader, &cache_for_reader);
+                    handle_incoming_text(
+                        &text,
+                        &pending_for_reader,
+                        &cache_for_reader,
+                        &sync_for_reader,
+                        &epoch_for_reader,
+                        epoch,
+                    );
                 }
                 Ok(Message::Binary(bin)) => {
                     if let Ok(text) = std::str::from_utf8(&bin) {
-                        handle_incoming_text(text, &pending_for_reader, &cache_for_reader);
+                        handle_incoming_text(
+                            text,
+                            &pending_for_reader,
+                            &cache_for_reader,
+                            &sync_for_reader,
+                            &epoch_for_reader,
+                            epoch,
+                        );
                     }
                 }
                 Ok(Message::Close(_)) => break,
@@ -460,18 +595,30 @@ async fn run_single_connection(
         }
     });
 
+    // Guard aborts both reader and writer tasks on every exit path, including
+    // supervisor `task.abort()`, dropping the WebSocket stream and closing the socket.
+    let mut tasks = SessionTasks {
+        writer: writer_task,
+        reader: reader_task,
+    };
+
     // Authenticate & discover hub serial via `hub.list`, then load full catalog.
     let init_res = tokio::select! {
-        res = bootstrap_session(&session, &inner.cache, inner.options.request_timeout) => res,
+        res = bootstrap_session(&session, &inner.cache, &inner.epoch, inner.options.request_timeout) => res,
         _ = cancel_rx.changed() => {
-            cleanup_session(inner, &session, &pending, writer_task, reader_task);
+            cleanup_session(inner, &session, &pending);
             return ConnectionOutcome::Cancelled;
         }
     };
 
     if let Err(err) = init_res {
-        cleanup_session(inner, &session, &pending, writer_task, reader_task);
+        cleanup_session(inner, &session, &pending);
         return ConnectionOutcome::Disconnected(err.to_string());
+    }
+
+    if inner.epoch.load(Ordering::Acquire) != epoch || *cancel_rx.borrow() {
+        cleanup_session(inner, &session, &pending);
+        return ConnectionOutcome::Cancelled;
     }
 
     // Connected and catalog hydrated: reset backoff!
@@ -482,9 +629,6 @@ async fn run_single_connection(
     let mut heartbeat = tokio::time::interval(inner.options.heartbeat_interval);
     heartbeat.tick().await; // skip immediate tick
 
-    let mut reader_task = reader_task;
-    let mut writer_task = writer_task;
-
     let outcome = loop {
         tokio::select! {
             _ = cancel_rx.changed() => {
@@ -492,10 +636,10 @@ async fn run_single_connection(
                     break ConnectionOutcome::Cancelled;
                 }
             }
-            _ = &mut reader_task => {
+            _ = &mut tasks.reader => {
                 break ConnectionOutcome::Disconnected("peer closed stream".into());
             }
-            _ = &mut writer_task => {
+            _ = &mut tasks.writer => {
                 break ConnectionOutcome::Disconnected("writer closed".into());
             }
             _ = heartbeat.tick() => {
@@ -506,42 +650,32 @@ async fn run_single_connection(
         }
     };
 
-    if let Ok(mut guard) = inner.active_session.write()
-        && guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session))
-    {
-        *guard = None;
-    }
-    pending.fail_all(&SprutError::NotConnected);
+    cleanup_session(inner, &session, &pending);
     drop(outbound_tx);
-    writer_task.abort();
-    reader_task.abort();
+    drop(tasks);
 
     outcome
 }
 
-fn cleanup_session(
-    inner: &Arc<Inner>,
-    session: &Arc<ActiveSession>,
-    pending: &Arc<PendingMap>,
-    writer_task: JoinHandle<()>,
-    reader_task: JoinHandle<()>,
-) {
+fn cleanup_session(inner: &Arc<Inner>, session: &Arc<ActiveSession>, pending: &Arc<PendingMap>) {
     if let Ok(mut guard) = inner.active_session.write()
         && guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, session))
     {
         *guard = None;
     }
     pending.fail_all(&SprutError::NotConnected);
-    writer_task.abort();
-    reader_task.abort();
 }
 
 async fn bootstrap_session(
     session: &ActiveSession,
     cache: &Arc<RwLock<CatalogCache>>,
+    current_epoch: &AtomicU64,
     timeout: Duration,
 ) -> Result<(), SprutError> {
-    let hub_result = session.call("hub", "list", json!({}), timeout).await?;
+    let hub_result = session
+        .call("hub", "list", json!({}), timeout)
+        .await
+        .map_err(|e| tag_stage(e, "hub.list"))?;
     let hub_data = unwrap_rpc_result(&hub_result, "hub", "list");
     let hubs: Vec<HubInfo> = hub_data
         .get("hubs")
@@ -561,15 +695,18 @@ async fn bootstrap_session(
         *serial_guard = Some(hub.serial.clone());
     }
 
-    fetch_and_store_catalog(session, cache, Some(hub), timeout).await
+    fetch_and_store_catalog(session, cache, current_epoch, Some(hub), timeout).await
 }
 
 async fn fetch_and_store_catalog(
     session: &ActiveSession,
     cache: &Arc<RwLock<CatalogCache>>,
+    current_epoch: &AtomicU64,
     hub: Option<HubInfo>,
     timeout: Duration,
 ) -> Result<(), SprutError> {
+    let sync_guard = SyncGuard::start(&session.sync_buffer);
+
     let acc_result = session
         .call(
             "accessory",
@@ -577,7 +714,8 @@ async fn fetch_and_store_catalog(
             json!({ "expand": "services,characteristics" }),
             timeout,
         )
-        .await?;
+        .await
+        .map_err(|e| tag_stage(e, "accessory.list"))?;
     let acc_data = unwrap_rpc_result(&acc_result, "accessory", "list");
     let accessories: Vec<Accessory> = acc_data
         .get("accessories")
@@ -587,7 +725,10 @@ async fn fetch_and_store_catalog(
         .map_err(|e| SprutError::Protocol(format!("parse accessory.list: {e}")))?
         .unwrap_or_default();
 
-    let room_result = session.call("room", "list", json!({}), timeout).await?;
+    let room_result = session
+        .call("room", "list", json!({}), timeout)
+        .await
+        .map_err(|e| tag_stage(e, "room.list"))?;
     let room_data = unwrap_rpc_result(&room_result, "room", "list");
     let rooms: Vec<Room> = room_data
         .get("rooms")
@@ -597,7 +738,10 @@ async fn fetch_and_store_catalog(
         .map_err(|e| SprutError::Protocol(format!("parse room.list: {e}")))?
         .unwrap_or_default();
 
-    let scenario_result = session.call("scenario", "list", json!({}), timeout).await?;
+    let scenario_result = session
+        .call("scenario", "list", json!({}), timeout)
+        .await
+        .map_err(|e| tag_stage(e, "scenario.list"))?;
     let scenario_data = unwrap_rpc_result(&scenario_result, "scenario", "list");
     let scenarios: Vec<Scenario> = scenario_data
         .get("scenarios")
@@ -621,21 +765,35 @@ async fn fetch_and_store_catalog(
         Err(_) => Vec::new(),
     };
 
-    if let Ok(mut guard) = cache.write() {
-        guard.replace_catalog(hub, accessories, rooms, groups, scenarios);
-    }
+    sync_guard.finish_and_replace(
+        cache,
+        current_epoch,
+        session.epoch,
+        hub,
+        accessories,
+        rooms,
+        groups,
+        scenarios,
+    );
 
     Ok(())
 }
 
-fn handle_incoming_text(text: &str, pending: &PendingMap, cache: &Arc<RwLock<CatalogCache>>) {
+fn handle_incoming_text(
+    text: &str,
+    pending: &PendingMap,
+    cache: &Arc<RwLock<CatalogCache>>,
+    sync_buffer: &SyncBuffer,
+    current_epoch: &AtomicU64,
+    expected_epoch: u64,
+) {
     let Ok(msg) = serde_json::from_str::<Value>(text) else {
         return;
     };
 
     // Streaming event: update cached characteristic state when applicable.
     if let Some(event) = msg.get("event") {
-        handle_streaming_event(event, cache);
+        handle_streaming_event(event, cache, sync_buffer, current_epoch, expected_epoch);
         return;
     }
 
@@ -645,15 +803,12 @@ fn handle_incoming_text(text: &str, pending: &PendingMap, cache: &Arc<RwLock<Cat
 
     if let Some(err_val) = msg.get("error").filter(|v| !v.is_null()) {
         let code = err_val.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        let message = err_val
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown error")
-            .to_owned();
+        // Never retain or log arbitrary server error.message text because a hub
+        // may echo request parameters containing the auth token.
         let err = if code == ERR_INVALID_TOKEN {
             SprutError::AuthFailed("invalid or expired token".into())
         } else {
-            SprutError::Rpc { code, message }
+            SprutError::Rpc { code, stage: None }
         };
         pending.resolve(id, Err(err));
         return;
@@ -663,7 +818,13 @@ fn handle_incoming_text(text: &str, pending: &PendingMap, cache: &Arc<RwLock<Cat
     pending.resolve(id, Ok(result));
 }
 
-fn handle_streaming_event(event: &Value, cache: &Arc<RwLock<CatalogCache>>) {
+fn handle_streaming_event(
+    event: &Value,
+    cache: &Arc<RwLock<CatalogCache>>,
+    sync_buffer: &SyncBuffer,
+    current_epoch: &AtomicU64,
+    expected_epoch: u64,
+) {
     let Some(ch) = event
         .get("characteristic")
         .or_else(|| event.get("characteristics"))
@@ -677,10 +838,7 @@ fn handle_streaming_event(event: &Value, cache: &Arc<RwLock<CatalogCache>>) {
         vec![ch]
     };
 
-    let Ok(mut guard) = cache.write() else {
-        return;
-    };
-
+    let mut parsed = Vec::new();
     for item in items {
         let (Some(a_id), Some(s_id), Some(c_id)) = (
             item.get("aId").and_then(Value::as_i64),
@@ -694,8 +852,33 @@ fn handle_streaming_event(event: &Value, cache: &Arc<RwLock<CatalogCache>>) {
             .and_then(|c| c.get("value"))
             .or_else(|| item.get("value"))
             .and_then(ControlValue::from_json);
-        if let Some(val) = value {
-            guard.update_characteristic_value(a_id, s_id, c_id, val);
+        if let Some(value) = value {
+            parsed.push(CharacteristicEvent {
+                a_id,
+                s_id,
+                c_id,
+                value,
+            });
+        }
+    }
+
+    if parsed.is_empty() {
+        return;
+    }
+
+    // Lock ordering is always sync_buffer -> cache.
+    let Ok(mut buf_guard) = sync_buffer.lock() else {
+        return;
+    };
+    if current_epoch.load(Ordering::Acquire) != expected_epoch {
+        return;
+    }
+    if let Some(buf) = buf_guard.as_mut() {
+        buf.extend(parsed.iter().cloned());
+    }
+    if let Ok(mut guard) = cache.write() {
+        for ev in parsed {
+            guard.update_characteristic_value(ev.a_id, ev.s_id, ev.c_id, ev.value);
         }
     }
 }
