@@ -26,7 +26,7 @@ impl Plugin for SprutHubPlugin {
     fn configure(&self, settings: Map<String, Value>) {
         match self.config.write() {
             Ok(mut cfg) => {
-                let changed = cfg.apply_settings(&settings);
+                let changed = cfg.apply_snapshot(&settings);
                 eprintln!(
                     "spruthub: configured (changed={changed}, {})",
                     cfg.summary()

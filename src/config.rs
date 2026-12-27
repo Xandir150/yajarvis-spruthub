@@ -28,51 +28,38 @@ impl fmt::Debug for PluginConfig {
 }
 
 impl PluginConfig {
-    /// Builds initial configuration from `init.settings`.
+    /// Builds configuration from a full `jarvisd` settings snapshot (`init` / `configure`).
+    ///
+    /// In YaJarvis v0.11.7 (`plugins::set_settings` -> `settings_of`), the core itself
+    /// resolves panel password semantics (`""` keeps the stored secret, `null` deletes it)
+    /// before sending a complete snapshot to `configure`. Consequently, an empty string or
+    /// absent key in the snapshot means the token is currently unset/deleted.
     pub fn from_settings(settings: &Map<String, Value>) -> Self {
-        let mut config = Self::default();
-        config.apply_settings(settings);
-        config
+        let host = settings
+            .get("host")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let token = settings
+            .get("token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        Self { host, token }
     }
 
-    /// Updates configuration from `init` or `configure` settings.
-    ///
-    /// Follows `PLUGIN-AGENT.md` password field semantics:
-    /// - an empty string `""` keeps the previous token;
-    /// - `null` explicitly clears the token;
-    /// - a non-empty string replaces the token.
-    pub fn apply_settings(&mut self, settings: &Map<String, Value>) -> bool {
-        let mut changed = false;
-
-        if let Some(value) = settings.get("host") {
-            let next_host = match value {
-                Value::String(s) => s.trim().to_owned(),
-                Value::Null => String::new(),
-                _ => self.host.clone(),
-            };
-            if next_host != self.host {
-                self.host = next_host;
-                changed = true;
-            }
+    /// Replaces configuration with a new full settings snapshot from `configure`.
+    /// Returns `true` if any field changed.
+    pub fn apply_snapshot(&mut self, settings: &Map<String, Value>) -> bool {
+        let next = Self::from_settings(settings);
+        if next != *self {
+            *self = next;
+            true
+        } else {
+            false
         }
-
-        if let Some(value) = settings.get("token") {
-            match value {
-                Value::String(s) if !s.is_empty() => {
-                    if *s != self.token {
-                        self.token = s.clone();
-                        changed = true;
-                    }
-                }
-                Value::Null if !self.token.is_empty() => {
-                    self.token.clear();
-                    changed = true;
-                }
-                _ => {}
-            }
-        }
-
-        changed
     }
 
     /// Safe one-line summary for `stderr` logs. Never includes the token value.
@@ -104,7 +91,7 @@ mod tests {
     fn from_settings_reads_trimmed_host_and_token() {
         let cfg = PluginConfig::from_settings(&map(json!({
             "host": "  192.0.2.10  ",
-            "token": "fake-token-123"
+            "token": "  fake-token-123  "
         })));
         assert_eq!(cfg.host, "192.0.2.10");
         assert_eq!(cfg.token, "fake-token-123");
@@ -126,34 +113,49 @@ mod tests {
     }
 
     #[test]
-    fn configure_empty_password_preserves_token_and_null_clears_it() {
+    fn configure_applies_full_snapshot_including_deletion() {
         let mut cfg = PluginConfig::from_settings(&map(json!({
             "host": "192.0.2.10",
             "token": "fake-initial-token"
         })));
 
-        assert!(cfg.apply_settings(&map(json!({
+        // Saving host without changing password: core sends existing non-empty token.
+        assert!(cfg.apply_snapshot(&map(json!({
             "host": "192.0.2.20",
-            "token": ""
+            "token": "fake-initial-token"
         }))));
         assert_eq!(cfg.host, "192.0.2.20");
         assert_eq!(cfg.token, "fake-initial-token");
 
-        assert!(cfg.apply_settings(&map(json!({
+        // Rotating token.
+        assert!(cfg.apply_snapshot(&map(json!({
+            "host": "192.0.2.20",
             "token": "fake-rotated-token"
         }))));
-        assert_eq!(cfg.host, "192.0.2.20");
         assert_eq!(cfg.token, "fake-rotated-token");
 
-        assert!(!cfg.apply_settings(&map(json!({
+        // Unchanged snapshot reports changed=false.
+        assert!(!cfg.apply_snapshot(&map(json!({
             "host": "192.0.2.20",
             "token": "fake-rotated-token"
         }))));
 
-        assert!(cfg.apply_settings(&map(json!({
-            "token": null
+        // Deleting token in panel: core sends manifest default "" in snapshot.
+        assert!(cfg.apply_snapshot(&map(json!({
+            "host": "192.0.2.20",
+            "token": ""
         }))));
         assert_eq!(cfg.token, "");
         assert_eq!(cfg.summary(), "host=192.0.2.20 token=unset");
+
+        // Re-setting token and deleting via missing key also clears token.
+        assert!(cfg.apply_snapshot(&map(json!({
+            "host": "192.0.2.20",
+            "token": "fake-new-token"
+        }))));
+        assert!(cfg.apply_snapshot(&map(json!({
+            "host": "192.0.2.20"
+        }))));
+        assert_eq!(cfg.token, "");
     }
 }

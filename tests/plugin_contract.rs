@@ -81,13 +81,14 @@ async fn process_speaks_framed_protocol_without_env_and_redacts_token_in_stderr(
     tokio::time::timeout(Duration::from_secs(5), async {
         write_frame(&mut stdin, &init_req).await.unwrap();
         let reply = read_frame(&mut stdout).await.unwrap();
-        assert_eq!(reply["result"]["api"], API);
-        assert!(reply["result"]["tools"].is_array());
+        let result = reply.get("result").expect("init reply missing result");
+        assert_eq!(result["api"], API);
+        assert!(result["tools"].is_array());
     })
     .await
     .expect("init timed out");
 
-    // Empty password keeps existing token; host updates cleanly.
+    // Saving host without changing password: core sends snapshot with existing non-empty token.
     tokio::time::timeout(Duration::from_secs(5), async {
         write_frame(
             &mut stdin,
@@ -95,19 +96,19 @@ async fn process_speaks_framed_protocol_without_env_and_redacts_token_in_stderr(
                 "method": "configure",
                 "params": {
                     "host": "192.0.2.20",
-                    "token": ""
+                    "token": fake_token_initial
                 }
             }),
         )
         .await
         .unwrap();
         let reply = read_frame(&mut stdout).await.unwrap();
-        assert_eq!(reply["result"], Value::Null);
+        assert_eq!(reply.get("result"), Some(&Value::Null));
     })
     .await
     .expect("configure (keep token) timed out");
 
-    // Rotate token via configure.
+    // Rotate token via full snapshot.
     tokio::time::timeout(Duration::from_secs(5), async {
         write_frame(
             &mut stdin,
@@ -122,31 +123,32 @@ async fn process_speaks_framed_protocol_without_env_and_redacts_token_in_stderr(
         .await
         .unwrap();
         let reply = read_frame(&mut stdout).await.unwrap();
-        assert_eq!(reply["result"], Value::Null);
+        assert_eq!(reply.get("result"), Some(&Value::Null));
     })
     .await
     .expect("configure (rotate token) timed out");
 
-    // Clear token explicitly with null.
+    // Delete token in panel: core sends manifest default "" in full snapshot.
     tokio::time::timeout(Duration::from_secs(5), async {
         write_frame(
             &mut stdin,
             &json!({
                 "method": "configure",
                 "params": {
-                    "token": null
+                    "host": "192.0.2.30",
+                    "token": ""
                 }
             }),
         )
         .await
         .unwrap();
         let reply = read_frame(&mut stdout).await.unwrap();
-        assert_eq!(reply["result"], Value::Null);
+        assert_eq!(reply.get("result"), Some(&Value::Null));
     })
     .await
     .expect("configure (clear token) timed out");
 
-    // Unhandled method returns null without corrupting stdout framing.
+    // Unhandled method returns explicit null result without corrupting stdout framing.
     tokio::time::timeout(Duration::from_secs(2), async {
         write_frame(
             &mut stdin,
@@ -158,7 +160,7 @@ async fn process_speaks_framed_protocol_without_env_and_redacts_token_in_stderr(
         .await
         .unwrap();
         let reply = read_frame(&mut stdout).await.unwrap();
-        assert_eq!(reply["result"], Value::Null);
+        assert_eq!(reply.get("result"), Some(&Value::Null));
     })
     .await
     .expect("command timed out");
@@ -176,8 +178,22 @@ async fn process_speaks_framed_protocol_without_env_and_redacts_token_in_stderr(
     assert!(status.success(), "expected clean exit, got {status}");
 
     let logs = stderr_task.await.expect("stderr task failed");
-    assert!(logs.contains("initialized"), "missing init log: {logs}");
-    assert!(logs.contains("configured"), "missing configure log: {logs}");
+    assert!(
+        logs.contains("initialized (host=192.0.2.10 token=set)"),
+        "unexpected init log: {logs}"
+    );
+    assert!(
+        logs.contains("configured (changed=true, host=192.0.2.20 token=set)"),
+        "missing keep-token configure log: {logs}"
+    );
+    assert!(
+        logs.contains("configured (changed=true, host=192.0.2.30 token=set)"),
+        "missing rotate-token configure log: {logs}"
+    );
+    assert!(
+        logs.contains("configured (changed=true, host=192.0.2.30 token=unset)"),
+        "missing clear-token configure log: {logs}"
+    );
     assert!(
         logs.contains("shutting down"),
         "missing shutdown log: {logs}"
