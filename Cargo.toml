@@ -1,0 +1,22 @@
+[package]
+name = "yajarvis-spruthub"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Native Rust plugin for YaJarvis (v0.11.7+) to control Sprut.hub directly over local WebSocket"
+repository = "https://github.com/shady2k/yajarvis-spruthub"
+
+[dependencies]
+jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", tag = "v0.11.7", package = "jarvis-plugin-sdk", features = ["process"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "time"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
