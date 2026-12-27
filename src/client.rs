@@ -1,5 +1,5 @@
 use crate::cache::CatalogCache;
-use crate::config::PluginConfig;
+use crate::config::{DecorativeLights, PluginConfig};
 use crate::protocol::{
     Accessory, ControlValue, ERR_INVALID_TOKEN, Group, HubInfo, Room, Scenario, SprutError,
     WS_ORIGIN, WS_SUBPROTOCOL, build_rpc_request, unwrap_rpc_result, validate_endpoint,
@@ -263,6 +263,7 @@ impl ActiveSession {
 struct Inner {
     options: ClientOptions,
     cache: Arc<RwLock<CatalogCache>>,
+    decorative_lights: RwLock<DecorativeLights>,
     state_tx: watch::Sender<ConnectionState>,
     state_rx: watch::Receiver<ConnectionState>,
     epoch: Arc<AtomicU64>,
@@ -290,6 +291,7 @@ impl SprutClient {
             inner: Arc::new(Inner {
                 options,
                 cache: Arc::new(RwLock::new(CatalogCache::new())),
+                decorative_lights: RwLock::new(DecorativeLights::default()),
                 state_tx,
                 state_rx,
                 epoch: Arc::new(AtomicU64::new(0)),
@@ -301,6 +303,14 @@ impl SprutClient {
 
     pub fn cache(&self) -> Arc<RwLock<CatalogCache>> {
         Arc::clone(&self.inner.cache)
+    }
+
+    pub fn decorative_lights(&self) -> DecorativeLights {
+        self.inner
+            .decorative_lights
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn state(&self) -> ConnectionState {
@@ -315,11 +325,17 @@ impl SprutClient {
     /// the previous WebSocket connection and any pending backoff sleep are
     /// cancelled immediately before starting a new connection.
     pub fn configure(&self, cfg: PluginConfig) {
+        if let Ok(mut deco) = self.inner.decorative_lights.write() {
+            *deco = cfg.decorative_lights.clone();
+        }
+
         let prev = {
             let mut guard = self.inner.supervisor.lock().expect("supervisor lock");
-            if let Some(existing) = guard.as_ref()
-                && existing.config == cfg
+            if let Some(existing) = guard.as_mut()
+                && existing.config.host == cfg.host
+                && existing.config.token == cfg.token
             {
+                existing.config.decorative_lights = cfg.decorative_lights;
                 return;
             }
             guard.take()

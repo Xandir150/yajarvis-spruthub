@@ -1,6 +1,9 @@
 use crate::cache::CatalogSnapshot;
 use crate::client::{ConnectionState, SprutClient};
-use crate::protocol::{Accessory, Characteristic, ControlValue, Group, Room, Scenario, SprutError};
+use crate::config::DecorativeLights;
+use crate::protocol::{
+    Accessory, Characteristic, ControlValue, Group, Room, Scenario, Service, SprutError,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -98,7 +101,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "spruthub_control_group",
-            "description": "Пакетно управлять всеми подходящими устройствами в комнате или группе одним вызовом (например, «выключи весь свет в гостиной»).",
+            "description": "Пакетно управлять всеми подходящими устройствами в комнате или группе одним вызовом. Для category=\"light\" по умолчанию (include_decorative: false) включается/выключается только основной свет; передавайте include_decorative: true только когда пользователь просит «весь свет» / «всё освещение». Для конкретной ленты или гирлянды управляйте устройством по имени через spruthub_set_characteristic.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -113,7 +116,11 @@ pub fn tool_definitions() -> Vec<Value> {
                     "category": {
                         "type": "string",
                         "enum": ["all", "light", "socket", "climate", "cover", "lock", "fan", "switch"],
-                        "description": "Категория устройств в комнате/группе (например: light для «весь свет»)."
+                        "description": "Категория устройств в комнате/группе (например: light для света)."
+                    },
+                    "include_decorative": {
+                        "type": "boolean",
+                        "description": "Только для category=\"light\". false (по умолчанию) — управлять только основным светом (без декоративного). true — включить также декоративный свет (ленты, гирлянды, подсветки); передавайте true только когда пользователь просит «весь свет» / «всё освещение»."
                     },
                     "characteristic": {
                         "type": "string",
@@ -387,6 +394,18 @@ async fn handle_set_characteristic(client: &SprutClient, args: &Value) -> Result
         }
     };
 
+    if acc.online == Some(false) {
+        return Ok(json!({
+            "ok": false,
+            "offline": true,
+            "skipped_offline": 1,
+            "device_id": acc.id,
+            "name": acc.name,
+            "room": room_name_for(&snap.rooms, acc.effective_room_id()),
+            "message": format!("Устройство «{}» недоступно (offline); команда не отправлена.", acc.name)
+        }));
+    }
+
     let candidates = find_characteristics(acc, char_query);
     if candidates.is_empty() {
         return Ok(json!({
@@ -567,6 +586,12 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
         target_group = Some(matched[0]);
     }
 
+    let include_decorative = args
+        .get("include_decorative")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let decorative = client.decorative_lights();
+
     let group_acc_ids: Option<HashSet<i64>> =
         target_group.map(|g| g.accessory_ids.iter().copied().collect());
     let group_svc_ids: Option<HashSet<i64>> =
@@ -575,6 +600,7 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
     let mut targets: Vec<(&Accessory, &Characteristic, ControlValue)> = Vec::new();
     let mut results = Vec::new();
     let mut rejected = 0usize;
+    let mut skipped_offline = 0usize;
     for acc in &snap.accessories {
         if let Some(room) = target_room
             && acc.effective_room_id() != Some(room.id)
@@ -603,8 +629,27 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
             if category != "all" && !service_matches_category(svc, category) {
                 continue;
             }
+            if category == "light"
+                && !include_decorative
+                && is_decorative_light(acc, svc, &decorative)
+            {
+                continue;
+            }
             for ch in &svc.characteristics {
                 if !ch.control.write || !characteristic_matches_query(ch, char_query) {
+                    continue;
+                }
+                if acc.online == Some(false) {
+                    skipped_offline += 1;
+                    results.push(json!({
+                        "device_id": acc.id,
+                        "name": acc.name,
+                        "room": room_name_for(&snap.rooms, acc.effective_room_id()),
+                        "service_id": ch.s_id,
+                        "characteristic_id": ch.c_id,
+                        "status": "skipped_offline",
+                        "error": "Устройство недоступно (offline); команда пропущена."
+                    }));
                     continue;
                 }
                 match coerce_control_value(raw_value, ch) {
@@ -627,7 +672,7 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
     }
 
     if targets.is_empty() {
-        if rejected == 0 {
+        if rejected == 0 && skipped_offline == 0 {
             return Ok(json!({
                 "ok": false,
                 "total": 0,
@@ -636,10 +681,31 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
                 "unconfirmed": 0,
                 "not_started": 0,
                 "rejected": 0,
+                "skipped_offline": 0,
                 "results": results,
                 "message": "Подходящие управляемые устройства не найдены."
             }));
         }
+        if rejected == 0 {
+            return Ok(json!({
+                "ok": false,
+                "partial": false,
+                "total": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "unconfirmed": 0,
+                "not_started": 0,
+                "rejected": 0,
+                "skipped_offline": skipped_offline,
+                "results": results,
+                "message": format!("Все подходящие характеристики ({skipped_offline}) относятся к недоступным устройствам (offline); команды не отправлены."),
+            }));
+        }
+        let offline_suffix = if skipped_offline > 0 {
+            format!(" Пропущено offline-характеристик: {skipped_offline}.")
+        } else {
+            String::new()
+        };
         return Ok(json!({
             "ok": false,
             "partial": false,
@@ -649,8 +715,9 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
             "unconfirmed": 0,
             "not_started": 0,
             "rejected": rejected,
+            "skipped_offline": skipped_offline,
             "results": results,
-            "message": format!("Значение не подходит ни одному из {rejected} найденных устройств; команды не отправлены."),
+            "message": format!("Значение не подходит ни одному из {rejected} найденных устройств; команды не отправлены.{offline_suffix}"),
         }));
     }
 
@@ -761,15 +828,20 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
     }
 
     let partial = succeeded > 0 && failed > 0;
+    let offline_suffix = if skipped_offline > 0 {
+        format!(" Пропущено offline-характеристик: {skipped_offline}.")
+    } else {
+        String::new()
+    };
     let message = if failed == 0 {
-        format!("Выполнено для {succeeded} из {total} устройств.")
+        format!("Выполнено для {succeeded} из {total} устройств.{offline_suffix}")
     } else if partial {
         format!(
-            "Выполнено частично: успешно {succeeded} из {total}, ошибок: {errors}, неподтверждено: {unconfirmed}, не начато: {not_started}, отклонено: {rejected}."
+            "Выполнено частично: успешно {succeeded} из {total}, ошибок: {errors}, неподтверждено: {unconfirmed}, не начато: {not_started}, отклонено: {rejected}.{offline_suffix}"
         )
     } else {
         format!(
-            "Не удалось выполнить команду (успешно 0 из {total}, ошибок: {errors}, неподтверждено: {unconfirmed}, не начато: {not_started}, отклонено: {rejected})."
+            "Не удалось выполнить команду (успешно 0 из {total}, ошибок: {errors}, неподтверждено: {unconfirmed}, не начато: {not_started}, отклонено: {rejected}).{offline_suffix}"
         )
     };
 
@@ -782,6 +854,7 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
         "unconfirmed": unconfirmed,
         "not_started": not_started,
         "rejected": rejected,
+        "skipped_offline": skipped_offline,
         "results": results,
         "message": message,
     }))
@@ -1223,11 +1296,11 @@ fn normalize_category(raw: &str) -> Option<&'static str> {
     }
 }
 
-fn service_matches_category(svc: &crate::protocol::Service, category: &str) -> bool {
+fn service_matches_category(svc: &Service, category: &str) -> bool {
     let kind = svc.kind.to_lowercase();
     match category {
         "all" => true,
-        "light" => kind.contains("lightbulb") || kind.contains("light"),
+        "light" => kind == "lightbulb",
         "socket" => kind.contains("outlet") || kind.contains("socket"),
         "switch" => kind.contains("switch"),
         "cover" => kind.contains("windowcovering") || kind.contains("cover"),
@@ -1256,6 +1329,28 @@ fn accessory_matches_category(acc: &Accessory, category: &str) -> bool {
     acc.services
         .iter()
         .any(|s| service_matches_category(s, category))
+}
+
+const DECORATIVE_SUBSTRINGS: &[&str] = &[
+    "лент",
+    "гирлянд",
+    "подсветк",
+    "ночник",
+    "рамк",
+    "фоторамк",
+    "фон",
+];
+
+fn is_decorative_light(acc: &Accessory, svc: &Service, configured: &DecorativeLights) -> bool {
+    if !configured.is_empty() {
+        let svc_a_id = if svc.a_id != 0 { svc.a_id } else { acc.id };
+        return configured.matches(acc.id, svc.s_id) || configured.matches(svc_a_id, svc.s_id);
+    }
+    let acc_name = acc.name.to_lowercase().replace('ё', "е");
+    let svc_name = svc.name.to_lowercase().replace('ё', "е");
+    DECORATIVE_SUBSTRINGS
+        .iter()
+        .any(|needle| acc_name.contains(needle) || svc_name.contains(needle))
 }
 
 fn accessory_matches_query(acc: &Accessory, query: &str, rooms: &[Room]) -> bool {
@@ -1498,5 +1593,184 @@ mod tests {
         assert_eq!(normalize_category("неизвестное"), None);
         assert_eq!(parse_bool_alias("выключи"), Some(false));
         assert_eq!(parse_bool_alias("вкл"), Some(true));
+    }
+
+    #[test]
+    fn light_category_excludes_light_sensor() {
+        let bulb = Service {
+            a_id: 1,
+            s_id: 2,
+            name: "Свет".into(),
+            kind: "Lightbulb".into(),
+            ..Default::default()
+        };
+        let light_sensor = Service {
+            a_id: 308,
+            s_id: 2,
+            name: "Датчик движения".into(),
+            kind: "LightSensor".into(),
+            ..Default::default()
+        };
+        let motion_sensor = Service {
+            a_id: 110,
+            s_id: 2,
+            name: "Датчик движения".into(),
+            kind: "MotionSensor".into(),
+            ..Default::default()
+        };
+        let not_lightbulb = Service {
+            a_id: 111,
+            s_id: 2,
+            name: "Не лампа".into(),
+            kind: "NotLightbulb".into(),
+            ..Default::default()
+        };
+
+        assert!(service_matches_category(&bulb, "light"));
+        assert!(!service_matches_category(&light_sensor, "light"));
+        assert!(!service_matches_category(&motion_sensor, "light"));
+        assert!(!service_matches_category(&not_lightbulb, "light"));
+        assert!(service_matches_category(&light_sensor, "sensor"));
+    }
+
+    #[test]
+    fn decorative_light_explicit_and_fallback_matching() {
+        let configured = DecorativeLights::from_value(Some(&json!("95, 7:18")));
+        let main_lamp = Accessory {
+            id: 10,
+            name: "Люстра".into(),
+            online: Some(true),
+            services: vec![Service {
+                a_id: 10,
+                s_id: 2,
+                name: "Свет".into(),
+                kind: "Lightbulb".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let by_id = Accessory {
+            id: 95,
+            name: "Лампа у ТВ".into(),
+            online: Some(true),
+            services: vec![Service {
+                a_id: 95,
+                s_id: 2,
+                name: "Свет".into(),
+                kind: "Lightbulb".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let multi_svc = Accessory {
+            id: 7,
+            name: "Модуль".into(),
+            online: Some(true),
+            services: vec![
+                Service {
+                    a_id: 7,
+                    s_id: 18,
+                    name: "Подсветка".into(),
+                    kind: "Lightbulb".into(),
+                    ..Default::default()
+                },
+                Service {
+                    a_id: 7,
+                    s_id: 19,
+                    name: "Потолок".into(),
+                    kind: "Lightbulb".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert!(!is_decorative_light(
+            &main_lamp,
+            &main_lamp.services[0],
+            &configured
+        ));
+        assert!(is_decorative_light(&by_id, &by_id.services[0], &configured));
+        assert!(is_decorative_light(
+            &multi_svc,
+            &multi_svc.services[0],
+            &configured
+        ));
+        assert!(!is_decorative_light(
+            &multi_svc,
+            &multi_svc.services[1],
+            &configured
+        ));
+
+        // When explicit list is configured, substring fallback is NOT used.
+        let strip_not_listed = Accessory {
+            id: 20,
+            name: "Светодиодная лента".into(),
+            online: Some(true),
+            services: vec![Service {
+                a_id: 20,
+                s_id: 2,
+                name: "Лента".into(),
+                kind: "Lightbulb".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!is_decorative_light(
+            &strip_not_listed,
+            &strip_not_listed.services[0],
+            &configured
+        ));
+
+        // When explicit list is empty, substring fallback applies.
+        let empty = DecorativeLights::default();
+        for name in [
+            "Светодиодная лента",
+            "Гирлянда",
+            "Подсветка кухни",
+            "Ночник",
+            "Рамка",
+            "Фоторамка",
+            "Фоновый свет",
+        ] {
+            let acc = Accessory {
+                id: 50,
+                name: name.into(),
+                online: Some(true),
+                services: vec![Service {
+                    a_id: 50,
+                    s_id: 2,
+                    name: "Light".into(),
+                    kind: "Lightbulb".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert!(
+                is_decorative_light(&acc, &acc.services[0], &empty),
+                "expected decorative fallback match for: {name}"
+            );
+        }
+        assert!(!is_decorative_light(
+            &main_lamp,
+            &main_lamp.services[0],
+            &empty
+        ));
+    }
+
+    #[test]
+    fn control_group_schema_exposes_include_decorative_guidance() {
+        let defs = tool_definitions();
+        let cg = defs
+            .iter()
+            .find(|t| t["name"] == "spruthub_control_group")
+            .expect("spruthub_control_group missing");
+        let desc = cg["description"].as_str().unwrap_or("");
+        assert!(desc.contains("include_decorative"));
+        assert!(desc.contains("весь свет"));
+        assert_eq!(
+            cg["parameters"]["properties"]["include_decorative"]["type"],
+            "boolean"
+        );
     }
 }

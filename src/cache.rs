@@ -210,7 +210,7 @@ mod tests {
         let acc = Accessory {
             id: 10,
             name: "Люстра".into(),
-            online: true,
+            online: Some(true),
             room_id: Some(1),
             services: vec![Service {
                 a_id: 10,

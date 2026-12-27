@@ -41,6 +41,13 @@ fn manifest_matches_yajarvis_rust_contract() {
         .find(|s| s["key"] == "token")
         .expect("token setting missing");
     assert_eq!(token["type"], "password");
+
+    let decorative = settings
+        .iter()
+        .find(|s| s["key"] == "decorative_lights")
+        .expect("decorative_lights setting missing");
+    assert_eq!(decorative["type"], "text");
+    assert_eq!(decorative["required"], false);
 }
 
 #[tokio::test]

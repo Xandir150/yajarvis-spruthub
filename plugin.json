@@ -1,7 +1,7 @@
 {
   "id": "spruthub",
   "name": "Sprut.hub",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Локальное управление устройствами, комнатами и сценариями Sprut.hub по WebSocket.",
   "author": "shady2k",
   "homepage": "https://github.com/shady2k/yajarvis-spruthub",
@@ -31,6 +31,14 @@
       "hint": "Токен Sprut.hub для авторизации по WebSocket.",
       "default": "",
       "required": true
+    },
+    {
+      "key": "decorative_lights",
+      "label": "Декоративный свет",
+      "type": "text",
+      "hint": "Необязательно. Список ID устройств или пар aId:sId через запятую (например: 95, 96, 7:18). Исключается при управлении основным светом.",
+      "default": "",
+      "required": false
     }
   ]
 }
