@@ -414,14 +414,13 @@ async fn handle_set_characteristic(client: &SprutClient, args: &Value) -> Result
         }));
     }
 
-    let service_id = match args.get("service_id") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_i64().ok_or_else(|| {
+    let service_id =
+        match args.get("service_id") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_i64().ok_or_else(|| {
                 "Некорректный формат service_id: ожидается целое число.".to_owned()
-            })?,
-        ),
-    };
+            })?),
+        };
     let service_name = args
         .get("service")
         .and_then(Value::as_str)
@@ -1280,9 +1279,7 @@ fn select_writable_characteristic<'a>(
         let exact: Vec<&Characteristic> = candidates
             .iter()
             .copied()
-            .filter(|c| {
-                service_for_char(acc, c).is_some_and(|s| normalize_text(&s.name) == norm_s)
-            })
+            .filter(|c| service_for_char(acc, c).is_some_and(|s| normalize_text(&s.name) == norm_s))
             .collect();
         if !exact.is_empty() {
             candidates = exact;
