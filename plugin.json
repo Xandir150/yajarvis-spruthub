@@ -1,0 +1,35 @@
+{
+  "id": "spruthub",
+  "name": "Sprut.hub",
+  "version": "0.1.0",
+  "description": "Локальное управление устройствами, комнатами и сценариями Sprut.hub по WebSocket.",
+  "author": "shady2k",
+  "homepage": "https://github.com/shady2k/yajarvis-spruthub",
+  "kind": "rust",
+  "main": "yajarvis-spruthub",
+  "arch": "arm64",
+  "api": 1,
+  "category": "home",
+  "icon": "home",
+  "provides": [],
+  "min_core": "0.11.7",
+  "reboot_on_update": false,
+  "settings": [
+    {
+      "key": "host",
+      "label": "Адрес Sprut.hub",
+      "type": "text",
+      "hint": "IP-адрес или хост в локальной сети (например, 192.168.0.129).",
+      "default": "",
+      "required": true
+    },
+    {
+      "key": "token",
+      "label": "Токен доступа",
+      "type": "password",
+      "hint": "Токен Sprut.hub для авторизации по WebSocket.",
+      "default": "",
+      "required": true
+    }
+  ]
+}
