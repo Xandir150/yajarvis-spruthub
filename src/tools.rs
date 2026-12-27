@@ -394,7 +394,7 @@ async fn handle_set_characteristic(client: &SprutClient, args: &Value) -> Result
         }
     };
 
-    if !acc.online {
+    if acc.online == Some(false) {
         return Ok(json!({
             "ok": false,
             "offline": true,
@@ -639,7 +639,7 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
                 if !ch.control.write || !characteristic_matches_query(ch, char_query) {
                     continue;
                 }
-                if !acc.online {
+                if acc.online == Some(false) {
                     skipped_offline += 1;
                     results.push(json!({
                         "device_id": acc.id,
@@ -698,11 +698,11 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
                 "rejected": 0,
                 "skipped_offline": skipped_offline,
                 "results": results,
-                "message": format!("Все подходящие устройства ({skipped_offline}) недоступны (offline); команды не отправлены."),
+                "message": format!("Все подходящие характеристики ({skipped_offline}) относятся к недоступным устройствам (offline); команды не отправлены."),
             }));
         }
         let offline_suffix = if skipped_offline > 0 {
-            format!(" Пропущено offline: {skipped_offline}.")
+            format!(" Пропущено offline-характеристик: {skipped_offline}.")
         } else {
             String::new()
         };
@@ -829,7 +829,7 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
 
     let partial = succeeded > 0 && failed > 0;
     let offline_suffix = if skipped_offline > 0 {
-        format!(" Пропущено offline: {skipped_offline}.")
+        format!(" Пропущено offline-характеристик: {skipped_offline}.")
     } else {
         String::new()
     };
@@ -1300,7 +1300,7 @@ fn service_matches_category(svc: &Service, category: &str) -> bool {
     let kind = svc.kind.to_lowercase();
     match category {
         "all" => true,
-        "light" => kind.contains("lightbulb") && !kind.contains("sensor"),
+        "light" => kind == "lightbulb",
         "socket" => kind.contains("outlet") || kind.contains("socket"),
         "switch" => kind.contains("switch"),
         "cover" => kind.contains("windowcovering") || kind.contains("cover"),
@@ -1618,10 +1618,18 @@ mod tests {
             kind: "MotionSensor".into(),
             ..Default::default()
         };
+        let not_lightbulb = Service {
+            a_id: 111,
+            s_id: 2,
+            name: "Не лампа".into(),
+            kind: "NotLightbulb".into(),
+            ..Default::default()
+        };
 
         assert!(service_matches_category(&bulb, "light"));
         assert!(!service_matches_category(&light_sensor, "light"));
         assert!(!service_matches_category(&motion_sensor, "light"));
+        assert!(!service_matches_category(&not_lightbulb, "light"));
         assert!(service_matches_category(&light_sensor, "sensor"));
     }
 
@@ -1631,7 +1639,7 @@ mod tests {
         let main_lamp = Accessory {
             id: 10,
             name: "Люстра".into(),
-            online: true,
+            online: Some(true),
             services: vec![Service {
                 a_id: 10,
                 s_id: 2,
@@ -1644,7 +1652,7 @@ mod tests {
         let by_id = Accessory {
             id: 95,
             name: "Лампа у ТВ".into(),
-            online: true,
+            online: Some(true),
             services: vec![Service {
                 a_id: 95,
                 s_id: 2,
@@ -1657,7 +1665,7 @@ mod tests {
         let multi_svc = Accessory {
             id: 7,
             name: "Модуль".into(),
-            online: true,
+            online: Some(true),
             services: vec![
                 Service {
                     a_id: 7,
@@ -1698,7 +1706,7 @@ mod tests {
         let strip_not_listed = Accessory {
             id: 20,
             name: "Светодиодная лента".into(),
-            online: true,
+            online: Some(true),
             services: vec![Service {
                 a_id: 20,
                 s_id: 2,
@@ -1728,7 +1736,7 @@ mod tests {
             let acc = Accessory {
                 id: 50,
                 name: name.into(),
-                online: true,
+                online: Some(true),
                 services: vec![Service {
                     a_id: 50,
                     s_id: 2,

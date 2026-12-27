@@ -308,7 +308,7 @@ pub struct Accessory {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
-    pub online: bool,
+    pub online: Option<bool>,
     #[serde(default)]
     pub room_id: Option<i64>,
     #[serde(default)]
