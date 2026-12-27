@@ -765,3 +765,237 @@ async fn batch_command_respects_budget_on_silent_ws() {
     drop(stdin);
     let _ = child.wait().await;
 }
+
+#[tokio::test]
+async fn decorative_lights_light_sensor_and_offline_skipping() {
+    let hub = MockSprutHub::start().await;
+    {
+        let mut st = hub.state.lock().await;
+        st.custom_accessories = Some(json!([
+            {
+                "id": 10,
+                "name": "Люстра",
+                "roomId": 1,
+                "online": true,
+                "services": [{
+                    "aId": 10, "sId": 2, "name": "Основной свет", "type": "Lightbulb",
+                    "characteristics": [{
+                        "aId": 10, "sId": 2, "cId": 3,
+                        "control": { "name": "On", "type": "On", "value": { "boolValue": false }, "read": true, "write": true, "events": true }
+                    }]
+                }]
+            },
+            {
+                "id": 95,
+                "name": "Подсветка шкафа",
+                "roomId": 1,
+                "online": true,
+                "services": [{
+                    "aId": 95, "sId": 2, "name": "Лента", "type": "Lightbulb",
+                    "characteristics": [{
+                        "aId": 95, "sId": 2, "cId": 3,
+                        "control": { "name": "On", "type": "On", "value": { "boolValue": false }, "read": true, "write": true, "events": true }
+                    }]
+                }]
+            },
+            {
+                "id": 7,
+                "name": "Контроллер",
+                "roomId": 1,
+                "online": true,
+                "services": [
+                    {
+                        "aId": 7, "sId": 18, "name": "Верхний контур", "type": "Lightbulb",
+                        "characteristics": [{
+                            "aId": 7, "sId": 18, "cId": 3,
+                            "control": { "name": "On", "type": "On", "value": { "boolValue": false }, "read": true, "write": true, "events": true }
+                        }]
+                    },
+                    {
+                        "aId": 7, "sId": 19, "name": "Точечные", "type": "Lightbulb",
+                        "characteristics": [{
+                            "aId": 7, "sId": 19, "cId": 3,
+                            "control": { "name": "On", "type": "On", "value": { "boolValue": false }, "read": true, "write": true, "events": true }
+                        }]
+                    }
+                ]
+            },
+            {
+                "id": 324,
+                "name": "Twinkly",
+                "roomId": 1,
+                "online": false,
+                "services": [{
+                    "aId": 324, "sId": 2, "name": "Гирлянда", "type": "Lightbulb",
+                    "characteristics": [{
+                        "aId": 324, "sId": 2, "cId": 3,
+                        "control": { "name": "On", "type": "On", "value": { "boolValue": false }, "read": true, "write": true, "events": true }
+                    }]
+                }]
+            },
+            {
+                "id": 308,
+                "name": "Датчик движения",
+                "roomId": 1,
+                "online": true,
+                "services": [{
+                    "aId": 308, "sId": 2, "name": "Освещенность", "type": "LightSensor",
+                    "characteristics": [{
+                        "aId": 308, "sId": 2, "cId": 3,
+                        "control": { "name": "On", "type": "On", "value": { "boolValue": true }, "read": true, "write": true, "events": true }
+                    }]
+                }]
+            }
+        ]));
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_yajarvis-spruthub"))
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn plugin");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+
+    write_frame(
+        &mut stdin,
+        &json!({
+            "method": "init",
+            "params": {
+                "api": API,
+                "info": { "room": "Гостиная", "language": "ru" },
+                "settings": {
+                    "host": hub.host(),
+                    "token": FAKE_TOKEN,
+                    "decorative_lights": "95, 7:18"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = read_frame(&mut stdout).await.unwrap();
+
+    // Wait for catalog sync and verify LightSensor id=308 is NOT in category="light".
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let search_res = loop {
+        let reply = call_tool(
+            &mut stdin,
+            &mut stdout,
+            "spruthub_search_devices",
+            json!({ "room": "гостиная", "category": "light" }),
+        )
+        .await;
+        if reply.get("result").is_some() {
+            break reply["result"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sync timeout: {reply}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let found_ids: Vec<i64> = search_res["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["device_id"].as_i64().unwrap())
+        .collect();
+    assert!(!found_ids.contains(&308), "LightSensor leaked into light");
+    assert_eq!(found_ids.len(), 4);
+
+    // Default include_decorative=false skips 95 and 7:18, and skips offline 324 into skipped_offline.
+    let res_main = call_tool(
+        &mut stdin,
+        &mut stdout,
+        "spruthub_control_group",
+        json!({ "room": "гостиная", "category": "light", "value": true }),
+    )
+    .await;
+    let r = &res_main["result"];
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["succeeded"], 2);
+    assert_eq!(r["failed"], 0);
+    assert_eq!(r["skipped_offline"], 1);
+    {
+        let st = hub.state.lock().await;
+        let sent: Vec<(i64, i64)> = st
+            .updates
+            .iter()
+            .map(|u| (u["aId"].as_i64().unwrap(), u["sId"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(sent, vec![(10, 2), (7, 19)]);
+    }
+
+    // include_decorative=true includes 95 and 7:18, still skips offline 324.
+    hub.state.lock().await.updates.clear();
+    let res_all = call_tool(
+        &mut stdin,
+        &mut stdout,
+        "spruthub_control_group",
+        json!({ "room": "гостиная", "category": "light", "include_decorative": true, "value": true }),
+    )
+    .await;
+    let r2 = &res_all["result"];
+    assert_eq!(r2["ok"], true);
+    assert_eq!(r2["succeeded"], 4);
+    assert_eq!(r2["failed"], 0);
+    assert_eq!(r2["skipped_offline"], 1);
+    {
+        let st = hub.state.lock().await;
+        let sent: Vec<(i64, i64)> = st
+            .updates
+            .iter()
+            .map(|u| (u["aId"].as_i64().unwrap(), u["sId"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(sent, vec![(10, 2), (95, 2), (7, 18), (7, 19)]);
+    }
+
+    // Clearing decorative_lights via configure switches to substring fallback without reconnect.
+    hub.state.lock().await.updates.clear();
+    write_frame(
+        &mut stdin,
+        &json!({
+            "method": "configure",
+            "params": {
+                "host": hub.host(),
+                "token": FAKE_TOKEN,
+                "decorative_lights": ""
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = read_frame(&mut stdout).await.unwrap();
+
+    let res_fallback = call_tool(
+        &mut stdin,
+        &mut stdout,
+        "spruthub_control_group",
+        json!({ "room": "гостиная", "category": "light", "value": true }),
+    )
+    .await;
+    let rf = &res_fallback["result"];
+    assert_eq!(rf["ok"], true);
+    assert_eq!(rf["succeeded"], 3);
+    assert_eq!(rf["skipped_offline"], 0); // id=324 "Гирлянда" excluded by fallback substring
+    {
+        let st = hub.state.lock().await;
+        let sent: Vec<(i64, i64)> = st
+            .updates
+            .iter()
+            .map(|u| (u["aId"].as_i64().unwrap(), u["sId"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(sent, vec![(10, 2), (7, 18), (7, 19)]);
+    }
+
+    write_frame(&mut stdin, &json!({ "method": "shutdown" }))
+        .await
+        .unwrap();
+    drop(stdin);
+    let _ = child.wait().await;
+}
