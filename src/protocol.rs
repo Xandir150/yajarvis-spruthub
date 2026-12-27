@@ -20,6 +20,7 @@ pub enum SprutError {
     NotConfigured,
     NotConnected,
     Cancelled,
+    QueueTimeout,
     Timeout,
     AuthFailed(String),
     Rpc { code: i64, stage: Option<String> },
@@ -34,6 +35,7 @@ impl fmt::Display for SprutError {
             Self::NotConfigured => write!(f, "spruthub host/token not configured"),
             Self::NotConnected => write!(f, "spruthub websocket is not connected"),
             Self::Cancelled => write!(f, "operation cancelled"),
+            Self::QueueTimeout => write!(f, "spruthub outbound queue timed out before send"),
             Self::Timeout => write!(f, "spruthub request timed out"),
             Self::AuthFailed(msg) => write!(f, "authentication failed: {msg}"),
             Self::Rpc {
