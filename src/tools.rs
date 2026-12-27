@@ -71,7 +71,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "spruthub_set_characteristic",
-            "description": "Изменить доступную для записи характеристику одного устройства Sprut.hub (например, включить свет, задать яркость или температуру).",
+            "description": "Изменить доступную для записи характеристику одного устройства Sprut.hub (например, включить свет, задать яркость или температуру). Для устройств с несколькими сервисами можно указать service_id или service (например, «Луна», «Фон»); без них автоматически выбирается основной Lightbulb. Для ColorTemperature поддерживаются миреды, кельвины (например 3000, \"3000K\", \"4000 К\") и пресеты: тёплый, нейтральный/дневной, холодный.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -87,12 +87,20 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "description": "Комната для уточнения устройства."
                     },
+                    "service_id": {
+                        "type": "integer",
+                        "description": "Числовой ID сервиса (sId) для явного выбора при нескольких одинаковых характеристиках."
+                    },
+                    "service": {
+                        "type": "string",
+                        "description": "Имя сервиса для явного выбора при нескольких одинаковых характеристиках (например: «Луна», «Фон»)."
+                    },
                     "characteristic": {
                         "type": "string",
-                        "description": "Имя/тип характеристики или алиас (например: On, свет, питание, Brightness, яркость, TargetTemperature, температура)."
+                        "description": "Имя/тип характеристики или алиас (например: On, свет, питание, Brightness, яркость, ColorTemperature, температура цвета, TargetTemperature, температура)."
                     },
                     "value": {
-                        "description": "Новое значение: bool, число, строка или разговорный алиас (вкл/выкл)."
+                        "description": "Новое значение: bool, число, строка или разговорный алиас (вкл/выкл). Для ColorTemperature также кельвины (3000, \"3000K\", \"4000 К\") и пресеты (тёплый, нейтральный, дневной, холодный)."
                     }
                 },
                 "required": ["characteristic", "value"]
@@ -406,56 +414,31 @@ async fn handle_set_characteristic(client: &SprutClient, args: &Value) -> Result
         }));
     }
 
-    let candidates = find_characteristics(acc, char_query);
-    if candidates.is_empty() {
-        return Ok(json!({
-            "ok": false,
-            "message": format!("Характеристика «{char_query}» не найдена у устройства «{}».", acc.name)
-        }));
-    }
+    let service_id = match args.get("service_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64().ok_or_else(|| {
+                "Некорректный формат service_id: ожидается целое число.".to_owned()
+            })?,
+        ),
+    };
+    let service_name = args
+        .get("service")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let writable: Vec<&Characteristic> = candidates
-        .iter()
-        .copied()
-        .filter(|c| c.control.write)
-        .collect();
-    if writable.is_empty() {
-        return Ok(json!({
-            "ok": false,
-            "read_only": true,
-            "message": format!("Характеристика «{}» у устройства «{}» доступна только для чтения.", candidates[0].control.name, acc.name)
-        }));
-    }
-
-    if writable.len() > 1 {
-        let items: Vec<Value> = writable
-            .iter()
-            .map(|c| {
-                let svc_name = acc
-                    .services
-                    .iter()
-                    .find(|s| s.s_id == c.s_id)
-                    .map(|s| s.name.as_str())
-                    .unwrap_or("");
-                json!({
-                    "service_id": c.s_id,
-                    "service": svc_name,
-                    "characteristic_id": c.c_id,
-                    "name": c.control.name,
-                    "type": c.control.kind,
-                })
-            })
-            .collect();
-        return Ok(ambiguity_response(
-            format!(
-                "У устройства «{}» несколько подходящих характеристик для «{char_query}».",
-                acc.name
-            ),
-            items,
-        ));
-    }
-
-    let target = writable[0];
+    let decorative = client.decorative_lights();
+    let target = match select_writable_characteristic(
+        acc,
+        char_query,
+        service_id,
+        service_name,
+        &decorative,
+    ) {
+        CharSelectOutcome::Selected(ch) => ch,
+        CharSelectOutcome::EarlyReturn(resp) => return Ok(resp),
+    };
     let a_id = if target.a_id != 0 {
         target.a_id
     } else {
@@ -1086,6 +1069,18 @@ fn control_value_label(v: &ControlValue) -> String {
 }
 
 fn coerce_control_value(raw: &Value, ch: &Characteristic) -> Result<ControlValue, String> {
+    if ch.control.kind.eq_ignore_ascii_case("colortemperature") {
+        let min = ch.control.min_value.unwrap_or(50.0);
+        let max = ch.control.max_value.unwrap_or(500.0);
+        let mireds = parse_color_temperature_mireds(raw, min, max)?;
+        return Ok(match ch.control.typed_value() {
+            Some(ControlValue::Float(_)) => ControlValue::Float(mireds as f64),
+            Some(ControlValue::Double(_)) => ControlValue::Double(mireds as f64),
+            Some(ControlValue::Long(_)) => ControlValue::Long(mireds),
+            _ => ControlValue::Int(mireds),
+        });
+    }
+
     let existing = ch.control.typed_value();
 
     let coerced = match existing {
@@ -1201,6 +1196,190 @@ fn parse_string_value(raw: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
+}
+
+fn parse_color_temperature_mireds(raw: &Value, min_val: f64, max_val: f64) -> Result<i64, String> {
+    let raw_num: f64 = match raw {
+        Value::Number(n) => n
+            .as_f64()
+            .filter(|f| f.is_finite())
+            .ok_or_else(|| "Ожидается корректное число для ColorTemperature.".to_owned())?,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            let norm = normalize_text(trimmed);
+            match norm.as_str() {
+                "теплый" | "warm" => 2700.0,
+                "нейтральный" | "дневной" | "neutral" | "daylight" => 4000.0,
+                "холодный" | "cool" | "cold" => 6000.0,
+                _ => {
+                    let stripped = trimmed
+                        .strip_suffix('K')
+                        .or_else(|| trimmed.strip_suffix('k'))
+                        .or_else(|| trimmed.strip_suffix('К'))
+                        .or_else(|| trimmed.strip_suffix('к'))
+                        .unwrap_or(trimmed)
+                        .trim()
+                        .replace(',', ".");
+                    stripped
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| {
+                            format!(
+                                "Не удалось распознать температуру цвета «{trimmed}» (укажите миреды, кельвины вроде 3000K или пресет: тёплый/нейтральный/холодный)."
+                            )
+                        })?
+                }
+            }
+        }
+        _ => {
+            return Err(
+                "Ожидается число или строка для ColorTemperature (миреды, кельвины или пресет)."
+                    .into(),
+            );
+        }
+    };
+
+    let mireds = if raw_num >= 1000.0 {
+        (1_000_000.0 / raw_num).round()
+    } else {
+        raw_num.round()
+    };
+
+    let clamped = if min_val <= max_val {
+        mireds.clamp(min_val, max_val)
+    } else {
+        mireds
+    };
+    Ok(clamped.round() as i64)
+}
+
+enum CharSelectOutcome<'a> {
+    Selected(&'a Characteristic),
+    EarlyReturn(Value),
+}
+
+fn service_for_char<'a>(acc: &'a Accessory, ch: &Characteristic) -> Option<&'a Service> {
+    acc.services.iter().find(|s| s.s_id == ch.s_id)
+}
+
+fn select_writable_characteristic<'a>(
+    acc: &'a Accessory,
+    char_query: &str,
+    service_id: Option<i64>,
+    service_name: Option<&str>,
+    decorative: &DecorativeLights,
+) -> CharSelectOutcome<'a> {
+    let mut candidates = find_characteristics(acc, char_query);
+
+    if let Some(sid) = service_id {
+        candidates.retain(|c| c.s_id == sid);
+    }
+    if let Some(sname) = service_name {
+        let norm_s = normalize_text(sname);
+        let exact: Vec<&Characteristic> = candidates
+            .iter()
+            .copied()
+            .filter(|c| {
+                service_for_char(acc, c).is_some_and(|s| normalize_text(&s.name) == norm_s)
+            })
+            .collect();
+        if !exact.is_empty() {
+            candidates = exact;
+        } else {
+            candidates.retain(|c| {
+                service_for_char(acc, c).is_some_and(|s| text_matches_query(&s.name, sname))
+            });
+        }
+    }
+
+    if candidates.is_empty() {
+        let msg = if service_id.is_some() || service_name.is_some() {
+            format!(
+                "Характеристика «{char_query}» не найдена в указанном сервисе устройства «{}».",
+                acc.name
+            )
+        } else {
+            format!(
+                "Характеристика «{char_query}» не найдена у устройства «{}».",
+                acc.name
+            )
+        };
+        return CharSelectOutcome::EarlyReturn(json!({
+            "ok": false,
+            "message": msg
+        }));
+    }
+
+    let mut writable: Vec<&Characteristic> = candidates
+        .iter()
+        .copied()
+        .filter(|c| c.control.write)
+        .collect();
+    if writable.is_empty() {
+        return CharSelectOutcome::EarlyReturn(json!({
+            "ok": false,
+            "read_only": true,
+            "message": format!(
+                "Характеристика «{}» у устройства «{}» доступна только для чтения.",
+                candidates[0].control.name, acc.name
+            )
+        }));
+    }
+
+    if writable.len() > 1 && service_id.is_none() && service_name.is_none() {
+        let lightbulbs: Vec<&Characteristic> = writable
+            .iter()
+            .copied()
+            .filter(|c| {
+                service_for_char(acc, c).is_some_and(|s| s.kind.eq_ignore_ascii_case("lightbulb"))
+            })
+            .collect();
+        if !lightbulbs.is_empty() {
+            writable = lightbulbs;
+        }
+
+        if writable.len() > 1 {
+            let non_decorative: Vec<&Characteristic> = writable
+                .iter()
+                .copied()
+                .filter(|c| {
+                    service_for_char(acc, c)
+                        .is_some_and(|s| !is_decorative_light(acc, s, decorative))
+                })
+                .collect();
+            if !non_decorative.is_empty() {
+                writable = non_decorative;
+            }
+        }
+    }
+
+    if writable.len() == 1 {
+        return CharSelectOutcome::Selected(writable[0]);
+    }
+
+    let items: Vec<Value> = writable
+        .iter()
+        .map(|c| {
+            let svc_name = service_for_char(acc, c)
+                .map(|s| s.name.as_str())
+                .unwrap_or("");
+            json!({
+                "service_id": c.s_id,
+                "service": svc_name,
+                "characteristic_id": c.c_id,
+                "name": c.control.name,
+                "type": c.control.kind,
+            })
+        })
+        .collect();
+    CharSelectOutcome::EarlyReturn(ambiguity_response(
+        format!(
+            "У устройства «{}» несколько подходящих характеристик для «{char_query}». Уточните service_id или service.",
+            acc.name
+        ),
+        items,
+    ))
 }
 
 fn normalize_text(input: &str) -> String {
@@ -1772,5 +1951,291 @@ mod tests {
             cg["parameters"]["properties"]["include_decorative"]["type"],
             "boolean"
         );
+    }
+
+    #[test]
+    fn set_characteristic_schema_exposes_service_and_color_temp_guidance() {
+        let defs = tool_definitions();
+        let tool = defs
+            .iter()
+            .find(|t| t["name"] == "spruthub_set_characteristic")
+            .expect("spruthub_set_characteristic missing");
+        let desc = tool["description"].as_str().unwrap_or("");
+        assert!(desc.contains("service_id"));
+        assert!(desc.contains("service"));
+        assert!(desc.contains("ColorTemperature"));
+        assert_eq!(
+            tool["parameters"]["properties"]["service_id"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            tool["parameters"]["properties"]["service"]["type"],
+            "string"
+        );
+    }
+
+    fn make_on_char(a_id: i64, s_id: i64, c_id: i64) -> Characteristic {
+        Characteristic {
+            a_id,
+            s_id,
+            c_id,
+            control: crate::protocol::CharacteristicControl {
+                name: "Вкл".into(),
+                kind: "On".into(),
+                value: Some(json!({ "boolValue": false })),
+                read: true,
+                write: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn auto_selects_lightbulb_over_switch() {
+        let lamp = Accessory {
+            id: 17,
+            name: "Прикроватный светильник".into(),
+            online: Some(true),
+            services: vec![
+                Service {
+                    a_id: 17,
+                    s_id: 13,
+                    name: "Лампочка".into(),
+                    kind: "Lightbulb".into(),
+                    characteristics: vec![make_on_char(17, 13, 1)],
+                    ..Default::default()
+                },
+                Service {
+                    a_id: 17,
+                    s_id: 20,
+                    name: "Луна".into(),
+                    kind: "Switch".into(),
+                    characteristics: vec![make_on_char(17, 20, 1)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let empty = DecorativeLights::default();
+
+        match select_writable_characteristic(&lamp, "On", None, None, &empty) {
+            CharSelectOutcome::Selected(ch) => assert_eq!(ch.s_id, 13),
+            CharSelectOutcome::EarlyReturn(v) => panic!("expected Selected(13), got {v}"),
+        }
+
+        // Explicit service_id selects the Switch "Луна".
+        match select_writable_characteristic(&lamp, "On", Some(20), None, &empty) {
+            CharSelectOutcome::Selected(ch) => assert_eq!(ch.s_id, 20),
+            CharSelectOutcome::EarlyReturn(v) => panic!("expected Selected(20), got {v}"),
+        }
+
+        // Explicit service name selects the Switch "Луна".
+        match select_writable_characteristic(&lamp, "On", None, Some("Луна"), &empty) {
+            CharSelectOutcome::Selected(ch) => assert_eq!(ch.s_id, 20),
+            CharSelectOutcome::EarlyReturn(v) => panic!("expected Selected(20), got {v}"),
+        }
+    }
+
+    #[test]
+    fn auto_selects_main_lightbulb_excluding_decorative() {
+        let chandelier = Accessory {
+            id: 7,
+            name: "Люстра".into(),
+            online: Some(true),
+            services: vec![
+                Service {
+                    a_id: 7,
+                    s_id: 13,
+                    name: "Лампочка".into(),
+                    kind: "Lightbulb".into(),
+                    characteristics: vec![make_on_char(7, 13, 1)],
+                    ..Default::default()
+                },
+                Service {
+                    a_id: 7,
+                    s_id: 18,
+                    name: "Фон".into(),
+                    kind: "Lightbulb".into(),
+                    characteristics: vec![make_on_char(7, 18, 1)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Explicit decorative_lights config excludes 7:18.
+        let configured = DecorativeLights::from_value(Some(&json!("7:18")));
+        match select_writable_characteristic(&chandelier, "On", None, None, &configured) {
+            CharSelectOutcome::Selected(ch) => assert_eq!(ch.s_id, 13),
+            CharSelectOutcome::EarlyReturn(v) => panic!("expected Selected(13), got {v}"),
+        }
+
+        // Empty decorative_lights falls back to substring ("фон").
+        let empty = DecorativeLights::default();
+        match select_writable_characteristic(&chandelier, "On", None, None, &empty) {
+            CharSelectOutcome::Selected(ch) => assert_eq!(ch.s_id, 13),
+            CharSelectOutcome::EarlyReturn(v) => panic!("expected Selected(13), got {v}"),
+        }
+
+        // Explicit service name still targets decorative service "Фон".
+        match select_writable_characteristic(&chandelier, "On", None, Some("Фон"), &configured) {
+            CharSelectOutcome::Selected(ch) => assert_eq!(ch.s_id, 18),
+            CharSelectOutcome::EarlyReturn(v) => panic!("expected Selected(18), got {v}"),
+        }
+    }
+
+    #[test]
+    fn keeps_ambiguous_for_equal_switches() {
+        let two_gang = Accessory {
+            id: 25,
+            name: "Выключатель".into(),
+            online: Some(true),
+            services: vec![
+                Service {
+                    a_id: 25,
+                    s_id: 10,
+                    name: "Клавиша 1".into(),
+                    kind: "Switch".into(),
+                    characteristics: vec![make_on_char(25, 10, 1)],
+                    ..Default::default()
+                },
+                Service {
+                    a_id: 25,
+                    s_id: 11,
+                    name: "Клавиша 2".into(),
+                    kind: "Switch".into(),
+                    characteristics: vec![make_on_char(25, 11, 1)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let empty = DecorativeLights::default();
+
+        match select_writable_characteristic(&two_gang, "On", None, None, &empty) {
+            CharSelectOutcome::Selected(ch) => {
+                panic!("expected ambiguity, got Selected({})", ch.s_id)
+            }
+            CharSelectOutcome::EarlyReturn(v) => {
+                assert_eq!(v["ok"], false);
+                assert_eq!(v["ambiguous"], true);
+                assert_eq!(v["candidates"].as_array().unwrap().len(), 2);
+                let msg = v["message"].as_str().unwrap_or("");
+                assert!(msg.contains("service_id"));
+                assert!(msg.contains("service"));
+            }
+        }
+    }
+
+    #[test]
+    fn converts_color_temperature_kelvins_presets_and_mireds_with_clamp() {
+        let ct_char = |min: Option<f64>, max: Option<f64>| Characteristic {
+            a_id: 1,
+            s_id: 2,
+            c_id: 3,
+            control: crate::protocol::CharacteristicControl {
+                name: "ColorTemperature".into(),
+                kind: "ColorTemperature".into(),
+                value: Some(json!({ "intValue": 250 })),
+                read: true,
+                write: true,
+                min_value: min,
+                max_value: max,
+                ..Default::default()
+            },
+        };
+
+        let bounded = ct_char(Some(50.0), Some(400.0));
+        assert_eq!(
+            coerce_control_value(&json!(3000), &bounded).unwrap(),
+            ControlValue::Int(333)
+        );
+        assert_eq!(
+            coerce_control_value(&json!("3000K"), &bounded).unwrap(),
+            ControlValue::Int(333)
+        );
+        assert_eq!(
+            coerce_control_value(&json!("4000 К"), &bounded).unwrap(),
+            ControlValue::Int(250)
+        );
+        assert_eq!(
+            coerce_control_value(&json!("тёплый"), &bounded).unwrap(),
+            ControlValue::Int(370)
+        );
+        assert_eq!(
+            coerce_control_value(&json!("теплый"), &bounded).unwrap(),
+            ControlValue::Int(370)
+        );
+        assert_eq!(
+            coerce_control_value(&json!("WARM"), &bounded).unwrap(),
+            ControlValue::Int(370)
+        );
+        assert_eq!(
+            coerce_control_value(&json!("нейтральный"), &bounded).unwrap(),
+            ControlValue::Int(250)
+        );
+        assert_eq!(
+            coerce_control_value(&json!("дневной"), &bounded).unwrap(),
+            ControlValue::Int(250)
+        );
+        assert_eq!(
+            coerce_control_value(&json!("neutral"), &bounded).unwrap(),
+            ControlValue::Int(250)
+        );
+        assert_eq!(
+            coerce_control_value(&json!("daylight"), &bounded).unwrap(),
+            ControlValue::Int(250)
+        );
+        assert_eq!(
+            coerce_control_value(&json!("холодный"), &bounded).unwrap(),
+            ControlValue::Int(167)
+        );
+        assert_eq!(
+            coerce_control_value(&json!("cool"), &bounded).unwrap(),
+            ControlValue::Int(167)
+        );
+        assert_eq!(
+            coerce_control_value(&json!("cold"), &bounded).unwrap(),
+            ControlValue::Int(167)
+        );
+
+        // Clamp high mireds (2000K = 500 -> max 400).
+        assert_eq!(
+            coerce_control_value(&json!(2000), &bounded).unwrap(),
+            ControlValue::Int(400)
+        );
+        // Clamp low mireds (10000K = 100, below min 153).
+        let narrow = ct_char(Some(153.0), Some(370.0));
+        assert_eq!(
+            coerce_control_value(&json!(10000), &narrow).unwrap(),
+            ControlValue::Int(153)
+        );
+        // Backward compatibility: values < 1000 stay as mireds (with clamp).
+        assert_eq!(
+            coerce_control_value(&json!(300), &bounded).unwrap(),
+            ControlValue::Int(300)
+        );
+        assert_eq!(
+            coerce_control_value(&json!(20), &bounded).unwrap(),
+            ControlValue::Int(50)
+        );
+        assert_eq!(
+            coerce_control_value(&json!(480), &bounded).unwrap(),
+            ControlValue::Int(400)
+        );
+
+        // Default clamp 50..500 when min/max are absent.
+        let unbounded = ct_char(None, None);
+        assert_eq!(
+            coerce_control_value(&json!(1500), &unbounded).unwrap(),
+            ControlValue::Int(500)
+        );
+        assert_eq!(
+            coerce_control_value(&json!(10), &unbounded).unwrap(),
+            ControlValue::Int(50)
+        );
+
+        // Invalid input returns error.
+        assert!(coerce_control_value(&json!("фиолетовый"), &bounded).is_err());
     }
 }

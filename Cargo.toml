@@ -1,6 +1,6 @@
 [package]
 name = "yajarvis-spruthub"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 description = "Native Rust plugin for YaJarvis (v0.11.7+) to control Sprut.hub directly over local WebSocket"
