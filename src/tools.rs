@@ -3,6 +3,7 @@ use crate::client::{ConnectionState, SprutClient};
 use crate::protocol::{Accessory, Characteristic, ControlValue, Group, Room, Scenario, SprutError};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::time::Duration;
 
 /// Returns YaJarvis tool definitions in flat format (no nested `"function"` key).
 pub fn tool_definitions() -> Vec<Value> {
@@ -163,6 +164,9 @@ pub async fn handle_tool_call(
     }
 }
 
+const BATCH_BUDGET: Duration = Duration::from_secs(10);
+const BATCH_PER_CALL_TIMEOUT: Duration = Duration::from_secs(4);
+
 fn parse_args(raw: &Value) -> Result<Value, String> {
     match raw {
         Value::Object(_) => Ok(raw.clone()),
@@ -233,11 +237,19 @@ fn handle_search_devices(client: &SprutClient, args: &Value) -> Result<Value, St
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let category = args
+    let category = match args
         .get("category")
         .and_then(Value::as_str)
-        .map(normalize_category)
-        .unwrap_or("all");
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => normalize_category(raw).ok_or_else(|| {
+            format!(
+                "Неизвестная категория «{raw}». Допустимые: all, light, socket, switch, cover, lock, fan, climate, sensor."
+            )
+        })?,
+        None => "all",
+    };
     let include_sensors = args
         .get("include_sensors")
         .and_then(Value::as_bool)
@@ -488,11 +500,19 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("On");
-    let category = args
+    let category = match args
         .get("category")
         .and_then(Value::as_str)
-        .map(normalize_category)
-        .unwrap_or("all");
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => normalize_category(raw).ok_or_else(|| {
+            format!(
+                "Неизвестная категория «{raw}». Допустимые: all, light, socket, switch, cover, lock, fan, climate, sensor."
+            )
+        })?,
+        None => "all",
+    };
 
     let mut target_room: Option<&Room> = None;
     if let Some(rq) = room_q {
@@ -550,6 +570,8 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
         target_group.map(|g| g.service_ids.iter().copied().collect());
 
     let mut targets: Vec<(&Accessory, &Characteristic, ControlValue)> = Vec::new();
+    let mut results = Vec::new();
+    let mut rejected = 0usize;
     for acc in &snap.accessories {
         if let Some(room) = target_room
             && acc.effective_room_id() != Some(room.id)
@@ -582,32 +604,80 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
                 if !ch.control.write || !characteristic_matches_query(ch, char_query) {
                     continue;
                 }
-                if let Ok(val) = coerce_control_value(raw_value, ch) {
-                    targets.push((acc, ch, val));
+                match coerce_control_value(raw_value, ch) {
+                    Ok(val) => targets.push((acc, ch, val)),
+                    Err(err) => {
+                        rejected += 1;
+                        results.push(json!({
+                            "device_id": acc.id,
+                            "name": acc.name,
+                            "room": room_name_for(&snap.rooms, acc.effective_room_id()),
+                            "service_id": ch.s_id,
+                            "characteristic_id": ch.c_id,
+                            "status": "rejected",
+                            "error": err,
+                        }));
+                    }
                 }
             }
         }
     }
 
     if targets.is_empty() {
+        if rejected == 0 {
+            return Ok(json!({
+                "ok": false,
+                "total": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "unconfirmed": 0,
+                "not_started": 0,
+                "rejected": 0,
+                "results": results,
+                "message": "Подходящие управляемые устройства не найдены."
+            }));
+        }
         return Ok(json!({
             "ok": false,
-            "total": 0,
+            "partial": false,
+            "total": rejected,
             "succeeded": 0,
-            "failed": 0,
-            "message": "Подходящие управляемые устройства не найдены."
+            "failed": rejected,
+            "unconfirmed": 0,
+            "not_started": 0,
+            "rejected": rejected,
+            "results": results,
+            "message": format!("Значение не подходит ни одному из {rejected} найденных устройств; команды не отправлены."),
         }));
     }
 
     let mut succeeded = 0usize;
-    let mut failed = 0usize;
+    let mut errors = 0usize;
+    let mut unconfirmed = 0usize;
+    let mut not_started = 0usize;
     let mut any_disconnected = false;
-    let mut results = Vec::with_capacity(targets.len());
+    let batch_start = tokio::time::Instant::now();
+    results.reserve(targets.len());
 
     for (acc, ch, control_value) in targets {
         let a_id = if ch.a_id != 0 { ch.a_id } else { acc.id };
         let s_id = ch.s_id;
         let c_id = ch.c_id;
+        let remaining = BATCH_BUDGET.saturating_sub(batch_start.elapsed());
+        if remaining.is_zero() {
+            not_started += 1;
+            results.push(json!({
+                "device_id": acc.id,
+                "name": acc.name,
+                "room": room_name_for(&snap.rooms, acc.effective_room_id()),
+                "service_id": s_id,
+                "characteristic_id": c_id,
+                "status": "not_started",
+                "error": "Превышен общий бюджет времени пакетной команды; запись не начата."
+            }));
+            continue;
+        }
+        let call_timeout = remaining.min(BATCH_PER_CALL_TIMEOUT);
         let res = client
             .call(
                 "characteristic",
@@ -620,7 +690,7 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
                         "value": control_value.to_json()
                     }
                 }),
-                None,
+                Some(call_timeout),
             )
             .await;
 
@@ -639,8 +709,20 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
                     "status": "ok"
                 }));
             }
+            Err(SprutError::Timeout) => {
+                unconfirmed += 1;
+                results.push(json!({
+                    "device_id": acc.id,
+                    "name": acc.name,
+                    "room": room_name_for(&snap.rooms, acc.effective_room_id()),
+                    "service_id": s_id,
+                    "characteristic_id": c_id,
+                    "status": "unconfirmed",
+                    "error": map_sprut_error(SprutError::Timeout)
+                }));
+            }
             Err(err) => {
-                failed += 1;
+                errors += 1;
                 if matches!(err, SprutError::NotConnected | SprutError::NotConfigured) {
                     any_disconnected = true;
                 }
@@ -657,8 +739,9 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
         }
     }
 
+    let failed = errors + unconfirmed + not_started + rejected;
     let total = succeeded + failed;
-    if succeeded == 0 && any_disconnected {
+    if succeeded == 0 && unconfirmed == 0 && any_disconnected {
         return Err("Sprut.hub недоступен: не удалось выполнить пакетную команду.".into());
     }
 
@@ -666,9 +749,13 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
     let message = if failed == 0 {
         format!("Выполнено для {succeeded} из {total} устройств.")
     } else if partial {
-        format!("Выполнено частично: успешно {succeeded} из {total}, ошибок: {failed}.")
+        format!(
+            "Выполнено частично: успешно {succeeded} из {total}, ошибок: {errors}, неподтверждено: {unconfirmed}, не начато: {not_started}, отклонено: {rejected}."
+        )
     } else {
-        format!("Не удалось выполнить команду ни для одного устройства (0 из {total}).")
+        format!(
+            "Не удалось выполнить команду (успешно 0 из {total}, ошибок: {errors}, неподтверждено: {unconfirmed}, не начато: {not_started}, отклонено: {rejected})."
+        )
     };
 
     Ok(json!({
@@ -677,6 +764,9 @@ async fn handle_control_group(client: &SprutClient, args: &Value) -> Result<Valu
         "total": total,
         "succeeded": succeeded,
         "failed": failed,
+        "unconfirmed": unconfirmed,
+        "not_started": not_started,
+        "rejected": rejected,
         "results": results,
         "message": message,
     }))
@@ -1082,7 +1172,7 @@ fn text_matches_query(haystack: &str, query: &str) -> bool {
     !q_stem.is_empty() && (h_stem == q_stem || h.contains(q_stem))
 }
 
-fn normalize_category(raw: &str) -> &'static str {
+fn normalize_category(raw: &str) -> Option<&'static str> {
     let norm = normalize_text(raw);
     let trimmed = norm
         .strip_prefix("весь ")
@@ -1090,19 +1180,31 @@ fn normalize_category(raw: &str) -> &'static str {
         .or_else(|| norm.strip_prefix("все "))
         .unwrap_or(&norm);
     match trimmed {
-        "light" | "lights" | "свет" | "освещение" | "лампа" | "лампы" | "люстра" | "светильник" => {
-            "light"
+        "all" | "все" | "всё" | "устройства" | "устройство" => {
+            Some("all")
         }
-        "socket" | "outlet" | "розетка" | "розетки" => "socket",
-        "sensor" | "датчик" | "датчики" | "сенсор" => "sensor",
+        "light"
+        | "lights"
+        | "свет"
+        | "освещение"
+        | "лампа"
+        | "лампы"
+        | "лампочка"
+        | "лампочки"
+        | "люстра"
+        | "люстры"
+        | "светильник"
+        | "светильники" => Some("light"),
+        "socket" | "outlet" | "розетка" | "розетки" => Some("socket"),
+        "sensor" | "датчик" | "датчики" | "сенсор" => Some("sensor"),
         "climate" | "thermostat" | "климат" | "термостат" | "кондиционер" | "обогреватель" => {
-            "climate"
+            Some("climate")
         }
-        "cover" | "blinds" | "шторы" | "штора" | "жалюзи" => "cover",
-        "lock" | "замок" => "lock",
-        "fan" | "вентилятор" => "fan",
-        "switch" | "выключатель" | "выключатели" => "switch",
-        _ => "all",
+        "cover" | "blinds" | "шторы" | "штора" | "жалюзи" => Some("cover"),
+        "lock" | "замок" => Some("lock"),
+        "fan" | "вентилятор" => Some("fan"),
+        "switch" | "выключатель" | "выключатели" => Some("switch"),
+        _ => None,
     }
 }
 
@@ -1201,7 +1303,8 @@ fn accessory_matches_query(acc: &Accessory, query: &str, rooms: &[Room]) -> bool
 
 fn characteristic_aliases(raw: &str) -> Vec<&'static str> {
     match normalize_text(raw).as_str() {
-        "on" | "power" | "свет" | "питание" | "вкл" | "выкл" | "состояние" => {
+        "on" | "power" | "свет" | "питание" | "вкл" | "выкл" | "состояние" =>
+        {
             vec!["on"]
         }
         "brightness" | "яркость" => vec!["brightness"],
@@ -1371,9 +1474,13 @@ mod tests {
         assert_eq!(match_rooms(&rooms, "в гостиной").len(), 1);
         assert_eq!(match_rooms(&rooms, "в гостиной")[0].id, 1);
         assert_eq!(match_rooms(&rooms, "спальне")[0].id, 2);
-        assert_eq!(normalize_category("весь свет"), "light");
-        assert_eq!(normalize_category("свет"), "light");
-        assert_eq!(normalize_category("освещение"), "light");
+        assert_eq!(normalize_category("весь свет"), Some("light"));
+        assert_eq!(normalize_category("свет"), Some("light"));
+        assert_eq!(normalize_category("освещение"), Some("light"));
+        assert_eq!(normalize_category("светильники"), Some("light"));
+        assert_eq!(normalize_category("all"), Some("all"));
+        assert_eq!(normalize_category("все"), Some("all"));
+        assert_eq!(normalize_category("неизвестное"), None);
         assert_eq!(parse_bool_alias("выключи"), Some(false));
         assert_eq!(parse_bool_alias("вкл"), Some(true));
     }

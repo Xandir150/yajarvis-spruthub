@@ -23,6 +23,8 @@ struct MockState {
     updates: Vec<Value>,
     runs: Vec<String>,
     fail_characteristic: Option<(i64, i64, i64)>,
+    silent_characteristics: Vec<(i64, i64, i64)>,
+    custom_accessories: Option<Value>,
 }
 
 struct MockSprutHub {
@@ -105,11 +107,17 @@ impl MockSprutHub {
                             .and_then(|a| a.get("list"))
                             .is_some()
                         {
+                            let list = state_inner
+                                .lock()
+                                .await
+                                .custom_accessories
+                                .clone()
+                                .unwrap_or_else(sample_accessories);
                             json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
-                                    "accessory": { "list": { "accessories": sample_accessories() } }
+                                    "accessory": { "list": { "accessories": list } }
                                 }
                             })
                         } else if params.get("room").and_then(|r| r.get("list")).is_some() {
@@ -152,6 +160,10 @@ impl MockSprutHub {
                             let c_id = upd["cId"].as_i64().unwrap_or(0);
                             let mut st = state_inner.lock().await;
                             st.updates.push(upd.clone());
+                            if st.silent_characteristics.contains(&(a_id, s_id, c_id)) {
+                                // Intentionally hang without sending any WS response.
+                                continue;
+                            }
                             if st.fail_characteristic == Some((a_id, s_id, c_id)) {
                                 json!({
                                     "jsonrpc": "2.0",
@@ -250,14 +262,25 @@ fn sample_accessories() -> Value {
                 "sId": 2,
                 "name": "Свет",
                 "type": "Lightbulb",
-                "characteristics": [{
-                    "aId": 11, "sId": 2, "cId": 3,
-                    "control": {
-                        "name": "On", "type": "On",
-                        "value": { "boolValue": true },
-                        "read": true, "write": true, "events": true
+                "characteristics": [
+                    {
+                        "aId": 11, "sId": 2, "cId": 3,
+                        "control": {
+                            "name": "On", "type": "On",
+                            "value": { "boolValue": true },
+                            "read": true, "write": true, "events": true
+                        }
+                    },
+                    {
+                        "aId": 11, "sId": 2, "cId": 4,
+                        "control": {
+                            "name": "Brightness", "type": "Brightness",
+                            "value": { "intValue": 30 },
+                            "read": true, "write": true, "events": true,
+                            "minValue": 0.0, "maxValue": 50.0
+                        }
                     }
-                }]
+                ]
             }]
         },
         {
@@ -502,6 +525,45 @@ async fn plugin_tools_end_to_end_over_rpc_to_mock_ws() {
         );
     }
 
+    // 7b. Unknown category must NOT expand to all devices/outlets; zero WS writes sent.
+    hub.state.lock().await.updates.clear();
+    let bad_cat = call_tool(
+        &mut stdin,
+        &mut stdout,
+        "spruthub_control_group",
+        json!({ "room": "в гостиной", "category": "гирлянды", "value": false }),
+    )
+    .await;
+    assert!(
+        bad_cat.get("error").is_some(),
+        "expected error for unknown category: {bad_cat}"
+    );
+    assert!(
+        hub.state.lock().await.updates.is_empty(),
+        "unknown category must not send any WS command"
+    );
+
+    // 7c. Incompatible value is reported as rejected instead of silently dropped.
+    hub.state.lock().await.updates.clear();
+    let rejected = call_tool(
+        &mut stdin,
+        &mut stdout,
+        "spruthub_control_group",
+        json!({ "room": "в гостиной", "category": "светильники", "characteristic": "яркость", "value": 80 }),
+    )
+    .await;
+    assert_eq!(rejected["result"]["ok"], false);
+    assert_eq!(rejected["result"]["partial"], true);
+    assert_eq!(rejected["result"]["total"], 2);
+    assert_eq!(rejected["result"]["succeeded"], 1);
+    assert_eq!(rejected["result"]["failed"], 1);
+    assert_eq!(rejected["result"]["rejected"], 1);
+    {
+        let st = hub.state.lock().await;
+        assert_eq!(st.updates.len(), 1);
+        assert_eq!(st.updates[0]["aId"], 10);
+    }
+
     // 8. Partial success on batch command (one light fails, one succeeds; token not leaked).
     {
         let mut st = hub.state.lock().await;
@@ -572,4 +634,134 @@ async fn plugin_tools_end_to_end_over_rpc_to_mock_ws() {
         !logs.contains(FAKE_TOKEN),
         "token leaked into stderr logs: {logs}"
     );
+}
+
+#[tokio::test]
+async fn batch_command_respects_budget_on_silent_ws() {
+    let hub = MockSprutHub::start().await;
+    let lights: Vec<Value> = (101..=105)
+        .map(|id| {
+            json!({
+                "id": id,
+                "name": format!("Лампа {id}"),
+                "roomId": 1,
+                "online": true,
+                "services": [{
+                    "aId": id,
+                    "sId": 2,
+                    "name": "Свет",
+                    "type": "Lightbulb",
+                    "characteristics": [{
+                        "aId": id, "sId": 2, "cId": 3,
+                        "control": {
+                            "name": "On", "type": "On",
+                            "value": { "boolValue": true },
+                            "read": true, "write": true, "events": true
+                        }
+                    }]
+                }]
+            })
+        })
+        .collect();
+    {
+        let mut st = hub.state.lock().await;
+        st.custom_accessories = Some(Value::Array(lights));
+        st.silent_characteristics = vec![(102, 2, 3), (103, 2, 3), (104, 2, 3), (105, 2, 3)];
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_yajarvis-spruthub"))
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn plugin");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+
+    write_frame(
+        &mut stdin,
+        &json!({
+            "method": "init",
+            "params": {
+                "api": API,
+                "info": { "room": "Гостиная", "language": "ru" },
+                "settings": { "host": hub.host(), "token": FAKE_TOKEN }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = read_frame(&mut stdout).await.unwrap();
+
+    // Wait for catalog sync.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = call_tool(
+            &mut stdin,
+            &mut stdout,
+            "spruthub_search_devices",
+            json!({ "room": "в гостиной", "category": "light" }),
+        )
+        .await;
+        if reply.get("result").is_some() {
+            assert_eq!(reply["result"]["count"], 5);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sync timeout: {reply}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Must return well before YaJarvis 15s tool deadline.
+    let started = tokio::time::Instant::now();
+    let reply = tokio::time::timeout(Duration::from_secs(14), async {
+        write_frame(
+            &mut stdin,
+            &json!({
+                "method": "tool",
+                "params": {
+                    "name": "spruthub_control_group",
+                    "arguments": { "room": "в гостиной", "category": "свет", "value": false }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        read_frame(&mut stdout).await.unwrap()
+    })
+    .await
+    .expect("batch command exceeded 14s budget before YaJarvis 15s deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(14),
+        "batch took too long: {elapsed:?}"
+    );
+
+    let res = &reply["result"];
+    assert_eq!(res["ok"], false);
+    assert_eq!(res["partial"], true);
+    assert_eq!(res["total"], 5);
+    assert_eq!(res["succeeded"], 1);
+    assert_eq!(res["unconfirmed"], 3);
+    assert_eq!(res["not_started"], 1);
+    assert_eq!(res["failed"], 4);
+
+    let st = hub.state.lock().await;
+    let sent_ids: Vec<i64> = st
+        .updates
+        .iter()
+        .map(|u| u["aId"].as_i64().unwrap())
+        .collect();
+    assert_eq!(sent_ids, vec![101, 102, 103, 104]);
+
+    write_frame(&mut stdin, &json!({ "method": "shutdown" }))
+        .await
+        .unwrap();
+    drop(stdin);
+    let _ = child.wait().await;
 }
